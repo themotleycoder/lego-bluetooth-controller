@@ -44,7 +44,11 @@ def build_dispatcher(
             route = None
         if route or smart_drive:
             track_model.register_train(
-                train_id, hub_id, route=route, smart_drive=smart_drive
+                train_id,
+                hub_id,
+                route=route,
+                smart_drive=smart_drive,
+                locate_on_start=settings.dispatcher_locate_on_start,
             )
         else:
             logger.warning(

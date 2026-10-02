@@ -20,6 +20,7 @@ from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 
 from config import get_settings
+from dispatcher.dispatcher import DispatcherBusyError
 from dispatcher.factory import build_dispatcher
 from middleware.auth import api_key_header, verify_api_key
 from servers.main import LegoController
@@ -406,6 +407,8 @@ async def control_self_drive(
             "self_drive": enabled,
         }
 
+    except DispatcherBusyError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     except Exception as e:
         logger.error(f"Self-drive command failed: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
@@ -509,6 +512,11 @@ async def get_connected_trains(
                 if train_id is not None
                 else False
             )
+            train_data["localised"] = (
+                dispatcher.track_model.is_localised(train_id)
+                if train_id is not None
+                else None
+            )
             train_data["track_position"] = (
                 dispatcher.track_model.train_position.get(train_id)
                 if train_id is not None
@@ -607,6 +615,7 @@ async def get_dispatcher_trains(
             "position": tm.train_position.get(train_id),
             "battery_v": tm.train_battery.get(train_id),
             "stopped": not tm.is_moving(train_id),
+            "localised": tm.is_localised(train_id),
             "seconds_since_last_tag": tm.seconds_since_last_tag(train_id),
         }
 

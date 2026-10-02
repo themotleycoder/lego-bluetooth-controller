@@ -201,6 +201,28 @@ class TestSelfDriveEndpoint:
         assert data["self_drive"] is True
         mock_dispatcher.set_self_drive.assert_awaited_with("TRN-A", True)
 
+    def test_selfdrive_conflict_when_another_train_is_locating(
+        self, client, test_api_key
+    ):
+        """A busy dispatcher is a 409, not a 500."""
+        from dispatcher.dispatcher import DispatcherBusyError
+
+        mock_dispatcher = MagicMock()
+        mock_dispatcher.track_model.train_id_for_hub_id.return_value = "TRN-A"
+        mock_dispatcher.set_self_drive = AsyncMock(
+            side_effect=DispatcherBusyError("TRN-B is locating")
+        )
+
+        with patch("webservice.train_service.dispatcher", mock_dispatcher):
+            response = client.post(
+                "/selfdrive",
+                json={"hub_id": "90:84:2B:18:28:36", "self_drive": 1},
+                headers={"X-API-Key": test_api_key},
+            )
+
+        assert response.status_code == status.HTTP_409_CONFLICT
+        assert "locating" in response.json()["detail"]
+
 
 class TestSwitchControlEndpoints:
     """Test suite for switch control endpoints."""

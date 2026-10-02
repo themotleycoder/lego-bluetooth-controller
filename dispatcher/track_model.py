@@ -197,6 +197,11 @@ class TrackModel:
         self._train_tick: dict[str, int] = {}
         self._train_last_edge: dict[str, Optional[str]] = {}
         self._train_start_switch: dict[str, Optional[str]] = {}
+        # Whether the train's position is known. Trains registered with
+        # locate_on_start begin unlocalised and become localised on their
+        # first tag read -- see localise().
+        self._train_localised: dict[str, bool] = {}
+        self._train_locate_on_start: dict[str, bool] = {}
 
         self._build()
 
@@ -499,9 +504,14 @@ class TrackModel:
         route: Optional[list[str]] = None,
         smart_drive: bool = False,
         start_switch: Optional[str] = None,
+        locate_on_start: bool = False,
     ) -> None:
         """
         Register a train, either with a fixed cyclic route or in smart-drive mode.
+
+        With `locate_on_start` (fixed routes only) the train's position is
+        treated as unknown until localise() is called, instead of assuming it
+        sits at its route's first switch.
 
         `route` is required unless `smart_drive=True`, in which case the train
         instead picks its next edge dynamically (see _choose_next_edge) --
@@ -540,6 +550,9 @@ class TrackModel:
         self._train_tick[train_id] = 0
         self._train_last_edge[train_id] = None
         self._train_last_confirmed_edge.pop(train_id, None)
+        locate = locate_on_start and bool(route) and not smart_drive
+        self._train_locate_on_start[train_id] = locate
+        self._train_localised[train_id] = not locate
 
     def reset_train(self, train_id: str) -> None:
         """
@@ -560,7 +573,61 @@ class TrackModel:
             route=train.route,
             smart_drive=self._train_smart_drive.get(train_id, False),
             start_switch=self._train_start_switch.get(train_id),
+            locate_on_start=self._train_locate_on_start.get(train_id, False),
         )
+
+    def is_localised(self, train_id: str) -> bool:
+        """False only for a locate-on-start train that hasn't yet read a tag."""
+        return self._train_localised.get(train_id, True)
+
+    def localise(
+        self, train_id: str, sensor_id: int, timestamp: float
+    ) -> Optional[Edge]:
+        """
+        Fix an unlocalised fixed-route train's position from a tag read.
+
+        The sensor's edge is looked up among the route's consecutive switch
+        pairs; the route fixes the direction of travel, so one read is enough.
+        The train is placed at the far switch of that edge with the edge
+        confirmed and nothing pending. Returns the located edge, or None
+        (leaving the train unlocalised) if the sensor isn't on the route.
+        Assumes the train faces along its route.
+        """
+        train = self.trains.get(train_id)
+        edge = self.sensor_on_edge(sensor_id)
+        if train is None or not train.route or edge is None:
+            return None
+        route = train.route
+        for i in range(len(route)):
+            candidates = self.edge_between(route[i], route[(i + 1) % len(route)])
+            if candidates and candidates[0] == edge:
+                break
+        else:
+            return None
+
+        self._train_route_index[train_id] = i + 1
+        self.train_position[train_id] = route[(i + 1) % len(route)]
+        self._train_last_confirmed_edge[train_id] = edge.id
+        self._pending_edges[train_id] = []
+        self._train_localised[train_id] = True
+        self.mark_tag_seen(train_id, timestamp)
+        return edge
+
+    def sensor_behind_train(self, train_id: str, sensor_id: int) -> bool:
+        """
+        True if the sensor is on the route edge just before the last confirmed
+        one -- what a fixed-route train facing backwards reads next.
+        """
+        train = self.trains.get(train_id)
+        edge = self.sensor_on_edge(sensor_id)
+        if train is None or not train.route or edge is None:
+            return False
+        route = train.route
+        idx = self._train_route_index.get(train_id, 0)
+        previous = self.edge_between(
+            route[(idx - 2) % len(route)], route[(idx - 1) % len(route)]
+        )
+        return bool(previous) and previous[0] == edge
 
     def is_smart_drive(self, train_id: str) -> bool:
         """True if this train picks its next edge dynamically instead of a fixed route."""

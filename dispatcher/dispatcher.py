@@ -26,6 +26,10 @@ from utils.logging_config import get_logger
 logger = get_logger(__name__)
 
 
+class DispatcherBusyError(Exception):
+    """A train can't start locating while another is locating or moving."""
+
+
 class Dispatcher:
     """
     Event-driven orchestrator: on each tag read it updates the train's
@@ -62,6 +66,9 @@ class Dispatcher:
         # Chain each train confirmed last time, still held because its tail may
         # not have cleared it yet -- see _edges_safe_to_release.
         self._awaiting_release: Dict[str, List[Edge]] = {}
+        # The one unlocalised train currently creeping to find its position.
+        self._locating_train: Optional[str] = None
+        self._locate_started_at = 0.0
 
     @property
     def track_model(self) -> TrackModel:
@@ -125,6 +132,10 @@ class Dispatcher:
             )
             return
 
+        if event.train_id == self._locating_train:
+            await self._handle_locate_read(event.train_id, sensor_id)
+            return
+
         was_emergency_train = event.train_id == self._emergency_train_id
 
         # The Pico's own clock isn't trusted: after a reboot it can be minutes
@@ -150,9 +161,14 @@ class Dispatcher:
             # no longer be trusted and everything is stopped.
             recovered = await self._recover_missed_read(event, sensor_id, received_at)
             if recovered is None:
+                hint = (
+                    " -- on the previous route edge, is it facing backwards?"
+                    if self._track_model.sensor_behind_train(event.train_id, sensor_id)
+                    else ""
+                )
                 await self._emergency_stop_all(
                     event.train_id,
-                    f"read unexpected sensor {sensor_id} (position lost)",
+                    f"read unexpected sensor {sensor_id} (position lost{hint})",
                 )
                 return
             result = recovered
@@ -231,6 +247,12 @@ class Dispatcher:
         """Try to move `train_id` onto `chain`; stop it if that isn't possible."""
         if not self._track_model.is_self_drive(train_id):
             return
+        # An unlocalised train has no position to advance from, and while one
+        # is locating no other train may move.
+        if not self._track_model.is_localised(train_id):
+            return
+        if self._locating_train not in (None, train_id):
+            return
         if not chain:
             return
 
@@ -293,18 +315,27 @@ class Dispatcher:
         from several past chain-grants, not just the most recent one), so
         other self-driving trains waiting on those blocks can proceed.
 
-        Returns False if train_id isn't a registered train.
+        Returns False if train_id isn't a registered train. Raises
+        DispatcherBusyError if the train is unlocalised and another train is
+        moving, or another train is already locating.
         """
         if train_id not in self._track_model.trains:
             return False
 
+        if enabled:
+            self._check_can_enable(train_id)
+
         self._track_model.set_self_drive(train_id, enabled)
 
-        if enabled:
+        if enabled and not self._track_model.is_localised(train_id):
+            await self._start_locating(train_id)
+        elif enabled:
             await self._claim_start_blocks(train_id)
             chain = self._track_model.next_block_chain_for_train(train_id)
             await self._attempt_advance(train_id, chain)
         else:
+            if train_id == self._locating_train:
+                self._locating_train = None
             await self._stop_train(train_id)
             self._awaiting_release.pop(train_id, None)
             retry_trains = await self._block_manager.release_all(train_id)
@@ -313,6 +344,82 @@ class Dispatcher:
                 await self._attempt_advance(retry_train, retry_chain)
 
         return True
+
+    def _check_can_enable(self, train_id: str) -> None:
+        """
+        Raise DispatcherBusyError if enabling self-drive for `train_id` now
+        would break the one-locating-train-at-a-time rule.
+
+        An unlocalised train's position is unknown, so block protection can't
+        cover it: every other train must be stopped while it creeps, and no
+        train may start while another is locating.
+        """
+        if self._locating_train not in (None, train_id):
+            raise DispatcherBusyError(
+                f"Train {self._locating_train} is locating; wait for it to "
+                f"finish before enabling {train_id}"
+            )
+        if self._track_model.is_localised(train_id):
+            return
+        moving = [
+            other
+            for other in self._track_model.trains
+            if other != train_id and self._track_model.is_moving(other)
+        ]
+        if moving:
+            raise DispatcherBusyError(
+                f"Train {train_id} must locate itself but {moving} "
+                "are moving; stop them first"
+            )
+
+    async def _start_locating(self, train_id: str) -> None:
+        """Creep `train_id` along its route until its first tag read."""
+        self._locating_train = train_id
+        self._locate_started_at = time.time()
+        logger.info(
+            f"Train {train_id} is unlocalised; creeping at "
+            f"{self._settings.dispatcher_locate_power}% until its first tag read"
+        )
+        await self._resume_train(train_id, self._settings.dispatcher_locate_power)
+
+    async def _abort_locating(self, train_id: str, reason: str) -> None:
+        """Stop a locating train, turn its self-drive off and say why."""
+        logger.critical(f"Train {train_id} could not be located: {reason}")
+        self._locating_train = None
+        self._track_model.set_self_drive(train_id, False)
+        await self._stop_train(train_id)
+
+    async def _handle_locate_read(self, train_id: str, sensor_id: int) -> None:
+        """
+        First tag read of a locating train: fix its position, take over the
+        block it is on, then hand it to normal block-protected running.
+        """
+        edge = self._track_model.localise(train_id, sensor_id, time.time())
+        if edge is None:
+            await self._abort_locating(
+                train_id,
+                f"sensor {sensor_id} is not on its route; move it onto the route",
+            )
+            return
+
+        self._locating_train = None
+        unavailable = await self._block_manager.claim_available(train_id, [edge])
+        if unavailable:
+            await self._emergency_stop_all(
+                train_id, f"located on {edge.id} but another train holds its block"
+            )
+            return
+        self._awaiting_release[train_id] = [edge]
+        logger.info(
+            f"Train {train_id} localised on edge {edge.id} (sensor {sensor_id}); "
+            f"now at switch {self._track_model.train_position[train_id]}"
+        )
+
+        await self._attempt_advance(
+            train_id, self._track_model.next_block_chain_for_train(train_id)
+        )
+        # Trains held back while this one was locating can go again.
+        await self._resume_all_after_emergency()
 
     async def reset(self) -> Dict[str, str]:
         """
@@ -330,6 +437,7 @@ class Dispatcher:
         self._emergency_train_id = None
         self._pending_chain.clear()
         self._awaiting_release.clear()
+        self._locating_train = None
         self._block_manager.reset()
         for train_id in list(self._track_model.trains):
             self._track_model.reset_train(train_id)
@@ -369,15 +477,16 @@ class Dispatcher:
         except (ValueError, ConnectionError) as e:
             logger.warning(f"Could not stop train {train_id}: {e}")
 
-    async def _resume_train(self, train_id: str) -> None:
-        """Resume a train at the configured cruise power."""
+    async def _resume_train(self, train_id: str, power: Optional[int] = None) -> None:
+        """Resume a train at `power`, defaulting to the configured cruise power."""
         train = self._track_model.trains.get(train_id)
         if train is None:
             return
         self._track_model.mark_stopped(train_id, False)
         try:
             await self._train_controller.handle_command(
-                train.hub_id, self._settings.dispatcher_cruise_power
+                train.hub_id,
+                self._settings.dispatcher_cruise_power if power is None else power,
             )
         except (ValueError, ConnectionError) as e:
             logger.warning(f"Could not resume train {train_id}: {e}")
@@ -396,8 +505,18 @@ class Dispatcher:
             await asyncio.sleep(self._settings.dispatcher_watchdog_check_interval)
             if self._emergency:
                 continue
+            locating = self._locating_train
+            if (
+                locating is not None
+                and time.time() - self._locate_started_at
+                > self._settings.dispatcher_locate_timeout
+            ):
+                await self._abort_locating(
+                    locating,
+                    f"no tag read within {self._settings.dispatcher_locate_timeout}s",
+                )
             for train_id in list(self._track_model.trains.keys()):
-                if not self._track_model.is_moving(train_id):
+                if train_id == locating or not self._track_model.is_moving(train_id):
                     continue
                 elapsed = self._track_model.seconds_since_last_tag(train_id)
                 if elapsed > self._settings.dispatcher_watchdog_timeout:

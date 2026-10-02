@@ -176,6 +176,21 @@ class Settings(BaseSettings):
     dispatcher_cruise_power: int = Field(
         default=40, description="Default motor power the dispatcher resumes trains at"
     )
+    dispatcher_locate_on_start: bool = Field(
+        default=False,
+        description=(
+            "Fixed-route trains start unlocalised: on self-drive enable they creep "
+            "until the first tag read fixes their position, instead of assuming "
+            "they sit at their route's first switch"
+        ),
+    )
+    dispatcher_locate_power: int = Field(
+        default=40, description="Motor power an unlocalised train creeps at"
+    )
+    dispatcher_locate_timeout: float = Field(
+        default=90.0,
+        description="Seconds a locating train may creep without reading a tag before it is stopped",
+    )
     train_hub_mapping: str = Field(
         default="",
         description=(

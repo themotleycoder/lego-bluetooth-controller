@@ -1,0 +1,191 @@
+"""Tests for locate-on-start: unlocalised trains creep until their first tag."""
+
+import time
+
+import pytest
+
+from dispatcher.dispatcher import DispatcherBusyError
+from dispatcher.mqtt_bridge import TagEvent
+from dispatcher.track_model import TrackModel
+from tests.test_dispatcher.test_dispatcher import (
+    TRN_A_HUB,
+    TRN_B_HUB,
+    build_dispatcher,
+    build_settings,
+)
+
+ROUTE = ["B", "D", "E", "I", "K"]
+
+
+def build_model(locate: bool = True) -> TrackModel:
+    model = TrackModel()
+    for i, sw in enumerate(["D", "E", "I", "K"], start=1):
+        model.configure_switch_wiring(sw, hub_id=i, port_name="SWITCH_A")
+    model.register_train("TRN-A", TRN_A_HUB, route=ROUTE, locate_on_start=locate)
+    model.register_train("TRN-B", TRN_B_HUB, route=ROUTE, locate_on_start=locate)
+    return model
+
+
+class TestTrackModelLocalise:
+    def test_trains_start_localised_by_default(self):
+        assert build_model(locate=False).is_localised("TRN-A")
+
+    def test_locate_on_start_begins_unlocalised(self):
+        assert not build_model().is_localised("TRN-A")
+
+    def test_smart_drive_is_never_unlocalised(self):
+        model = TrackModel()
+        model.register_train("S", "AA", smart_drive=True, locate_on_start=True)
+        assert model.is_localised("S")
+
+    def test_localise_places_train_at_far_switch_of_the_edge(self):
+        model = build_model()
+        edge = model.localise("TRN-A", 3, 1.0)  # D-E edge
+        assert edge.id == "DE_S"
+        assert model.train_position["TRN-A"] == "E"
+        assert model.is_localised("TRN-A")
+        assert not model.has_pending_edges("TRN-A")
+        # Next chain continues from E along the route
+        assert [e.id for e in model.next_block_chain_for_train("TRN-A")] == ["EI"]
+
+    def test_localise_on_cycle_closing_edge_wraps(self):
+        model = build_model()
+        model.localise("TRN-A", 2, 1.0)  # K-B edge
+        assert model.train_position["TRN-A"] == "B"
+        assert [e.id for e in model.next_block_chain_for_train("TRN-A")] == ["BD"]
+
+    def test_sensor_not_on_route_leaves_train_unlocalised(self):
+        model = build_model()
+        assert model.localise("TRN-A", 6, 1.0) is None  # A-H, not on route
+        assert not model.is_localised("TRN-A")
+
+    def test_reset_makes_train_unlocalised_again(self):
+        model = build_model()
+        model.localise("TRN-A", 3, 1.0)
+        model.reset_train("TRN-A")
+        assert not model.is_localised("TRN-A")
+
+    def test_sensor_behind_train_detects_previous_route_edge(self):
+        model = build_model()
+        model.localise("TRN-A", 3, 1.0)  # on D-E; previous edge is B-D
+        assert model.sensor_behind_train("TRN-A", 1)
+        assert not model.sensor_behind_train("TRN-A", 10)
+
+
+class TestDispatcherLocating:
+    async def test_enabling_creeps_at_locate_power_without_claiming_blocks(self):
+        settings = build_settings(dispatcher_locate_power=40)
+        d, model, _, tc, _ = build_dispatcher(build_model(), settings)
+        await d.set_self_drive("TRN-A", True)
+        tc.handle_command.assert_awaited_with(TRN_A_HUB, 40)
+        assert model.is_moving("TRN-A")
+        assert d._block_manager._reserved_by == {}
+
+    async def test_first_read_localises_claims_block_and_advances_at_cruise(self):
+        settings = build_settings(
+            dispatcher_locate_power=25, dispatcher_cruise_power=60
+        )
+        d, model, _, tc, _ = build_dispatcher(build_model(), settings)
+        await d.set_self_drive("TRN-A", True)
+
+        await d._handle_tag_event(TagEvent("TRN-A", "3", 1.0))
+
+        assert model.is_localised("TRN-A")
+        assert model.train_position["TRN-A"] == "E"
+        assert d._locating_train is None
+        assert d._block_manager._reserved_by["BLK_DE_S"] == "TRN-A"
+        assert d._block_manager._reserved_by["BLK_EI"] == "TRN-A"
+        tc.handle_command.assert_awaited_with(TRN_A_HUB, 60)
+
+    async def test_sensor_off_route_stops_train_and_disables_self_drive(self):
+        d, model, _, tc, _ = build_dispatcher(build_model())
+        await d.set_self_drive("TRN-A", True)
+
+        await d._handle_tag_event(TagEvent("TRN-A", "6", 1.0))
+
+        assert not model.is_localised("TRN-A")
+        assert not model.is_self_drive("TRN-A")
+        assert not model.is_moving("TRN-A")
+        assert d._locating_train is None
+        tc.handle_command.assert_awaited_with(TRN_A_HUB, 0)
+
+    async def test_located_on_block_held_by_another_train_emergency_stops(self):
+        d, model, _, tc, _ = build_dispatcher(build_model())
+        await d._block_manager.claim_available(
+            "TRN-B", [model.edges["DE_S"]]
+        )  # TRN-B already sits there
+        await d.set_self_drive("TRN-A", True)
+
+        await d._handle_tag_event(TagEvent("TRN-A", "3", 1.0))
+
+        assert d._emergency
+        assert not model.is_moving("TRN-A")
+
+    async def test_cannot_locate_while_another_train_moves(self):
+        d, model, *_ = build_dispatcher(build_model())
+        model.mark_stopped("TRN-B", False)
+        with pytest.raises(DispatcherBusyError):
+            await d.set_self_drive("TRN-A", True)
+        assert not model.is_self_drive("TRN-A")
+
+    async def test_other_train_cannot_start_while_one_is_locating(self):
+        d, model, *_ = build_dispatcher(build_model())
+        await d.set_self_drive("TRN-A", True)
+        with pytest.raises(DispatcherBusyError):
+            await d.set_self_drive("TRN-B", True)
+
+    async def test_locate_timeout_stops_the_train(self):
+        settings = build_settings(dispatcher_locate_timeout=0.05)
+        d, model, _, tc, _ = build_dispatcher(build_model(), settings)
+        await d.set_self_drive("TRN-A", True)
+        d.running = True
+        import asyncio
+
+        task = asyncio.create_task(d._watchdog_loop())
+        await asyncio.sleep(0.2)
+        d.running = False
+        task.cancel()
+
+        assert d._locating_train is None
+        assert not model.is_moving("TRN-A")
+        assert not d._emergency
+        assert not model.is_self_drive("TRN-A")
+
+    async def test_locating_train_is_not_hit_by_tag_watchdog(self):
+        settings = build_settings(dispatcher_locate_timeout=60)
+        d, model, *_ = build_dispatcher(build_model(), settings)
+        await d.set_self_drive("TRN-A", True)
+        model.mark_tag_seen("TRN-A", time.time() - 1000)  # stale tag time
+        import asyncio
+
+        d.running = True
+        task = asyncio.create_task(d._watchdog_loop())
+        await asyncio.sleep(0.1)
+        d.running = False
+        task.cancel()
+
+        assert not d._emergency
+        assert model.is_moving("TRN-A")
+
+    async def test_disabling_self_drive_cancels_locating(self):
+        d, model, *_ = build_dispatcher(build_model())
+        await d.set_self_drive("TRN-A", True)
+        await d.set_self_drive("TRN-A", False)
+        assert d._locating_train is None
+        assert not model.is_moving("TRN-A")
+
+    async def test_reset_clears_locating_and_localisation(self):
+        d, model, *_ = build_dispatcher(build_model())
+        await d.set_self_drive("TRN-A", True)
+        await d._handle_tag_event(TagEvent("TRN-A", "3", 1.0))
+        await d.reset()
+        assert not model.is_localised("TRN-A")
+
+    async def test_facing_backwards_is_reported_distinctly(self, caplog):
+        d, model, *_ = build_dispatcher(build_model())
+        await d.set_self_drive("TRN-A", True)
+        await d._handle_tag_event(TagEvent("TRN-A", "3", 1.0))  # located on D-E
+        with caplog.at_level("CRITICAL"):
+            await d._handle_tag_event(TagEvent("TRN-A", "1", 2.0))  # B-D: behind it
+        assert d._emergency
+        assert "facing backwards" in caplog.text
