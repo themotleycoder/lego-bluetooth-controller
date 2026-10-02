@@ -6,7 +6,7 @@ import pytest
 
 from dispatcher.dispatcher import DispatcherBusyError
 from dispatcher.mqtt_bridge import TagEvent
-from dispatcher.track_model import TrackModel
+from dispatcher.track_model import LocateStatus, TrackModel
 from tests.test_dispatcher.test_dispatcher import (
     TRN_A_HUB,
     TRN_B_HUB,
@@ -33,10 +33,10 @@ class TestTrackModelLocalise:
     def test_locate_on_start_begins_unlocalised(self):
         assert not build_model().is_localised("TRN-A")
 
-    def test_smart_drive_is_never_unlocalised(self):
+    def test_smart_drive_can_start_unlocalised(self):
         model = TrackModel()
         model.register_train("S", "AA", smart_drive=True, locate_on_start=True)
-        assert model.is_localised("S")
+        assert not model.is_localised("S")
 
     def test_localise_places_train_at_far_switch_of_the_edge(self):
         model = build_model()
@@ -189,3 +189,92 @@ class TestDispatcherLocating:
             await d._handle_tag_event(TagEvent("TRN-A", "1", 2.0))  # B-D: behind it
         assert d._emergency
         assert "facing backwards" in caplog.text
+
+
+def build_smart_model() -> TrackModel:
+    model = TrackModel()
+    for i, sw in enumerate(["D", "E", "F", "G", "H", "I", "K"], start=1):
+        model.configure_switch_wiring(sw, hub_id=i, port_name="SWITCH_A")
+    model.register_train("S", TRN_A_HUB, smart_drive=True, locate_on_start=True)
+    return model
+
+
+class TestSmartDriveLocalise:
+    def test_first_read_is_ambiguous(self):
+        model = build_smart_model()
+        status, edge = model.locate_read("S", 3, 1.0)
+        assert status is LocateStatus.NEED_MORE_READS and edge is None
+        assert not model.is_localised("S")
+
+    def test_two_adjacent_sensors_give_direction_forward(self):
+        model = build_smart_model()
+        model.locate_read("S", 3, 1.0)  # D-E
+        status, edge = model.locate_read("S", 10, 2.0)  # E-I
+        assert status is LocateStatus.LOCATED and edge.id == "EI"
+        assert model.train_position["S"] == "I"
+        assert model.is_localised("S")
+
+    def test_two_adjacent_sensors_give_direction_backward(self):
+        model = build_smart_model()
+        model.locate_read("S", 10, 1.0)  # E-I
+        status, edge = model.locate_read("S", 3, 2.0)  # then D-E: heading to D
+        assert status is LocateStatus.LOCATED and edge.id == "DE_S"
+        assert model.train_position["S"] == "D"
+
+    def test_direction_across_sensorless_edges(self):
+        model = build_smart_model()
+        model.locate_read("S", 10, 1.0)  # E-I, heading to I
+        status, edge = model.locate_read("S", 5, 2.0)  # I-K sensorless, then K-B
+        assert status is LocateStatus.LOCATED and edge.id == "BK"
+        assert model.train_position["S"] == "B"
+
+    def test_tag_order_on_a_multi_tag_edge_gives_direction(self):
+        model = build_smart_model()
+        model.locate_read("S", 5, 1.0)  # BK is [2, 14, 5], B -> K
+        status, edge = model.locate_read("S", 14, 2.0)  # 5 then 14: toward B
+        assert status is LocateStatus.LOCATED and edge.id == "BK"
+        assert model.train_position["S"] == "B"
+
+    def test_repeated_read_of_same_tag_stays_ambiguous(self):
+        model = build_smart_model()
+        model.locate_read("S", 3, 1.0)
+        status, _ = model.locate_read("S", 3, 2.0)
+        assert status is LocateStatus.NEED_MORE_READS
+
+    def test_inconsistent_read_restarts_the_search(self):
+        model = build_smart_model()
+        model.locate_read("S", 3, 1.0)
+        status, _ = model.locate_read("S", 6, 2.0)  # nowhere near D-E
+        assert status is LocateStatus.NEED_MORE_READS
+        status, edge = model.locate_read("S", 12, 3.0)  # A-C after A-H: heading to C
+        assert status is LocateStatus.LOCATED and edge.id == "AC"
+        assert model.train_position["S"] == "C"
+
+    def test_reset_makes_smart_train_unlocalised_again(self):
+        model = build_smart_model()
+        model.locate_read("S", 3, 1.0)
+        model.locate_read("S", 10, 2.0)
+        model.reset_train("S")
+        assert not model.is_localised("S")
+        status, _ = model.locate_read("S", 10, 3.0)
+        assert status is LocateStatus.NEED_MORE_READS
+
+
+class TestDispatcherSmartLocating:
+    async def test_second_read_localises_and_train_continues_at_cruise(self):
+        settings = build_settings(
+            dispatcher_locate_power=25, dispatcher_cruise_power=60
+        )
+        d, model, _, tc, _ = build_dispatcher(build_smart_model(), settings)
+        await d.set_self_drive("S", True)
+        tc.handle_command.assert_awaited_with(TRN_A_HUB, 25)
+
+        await d._handle_tag_event(TagEvent("S", "3", 1.0))
+        assert d._locating_train == "S"  # still creeping, direction unknown
+        tc.handle_command.assert_awaited_with(TRN_A_HUB, 25)
+
+        await d._handle_tag_event(TagEvent("S", "10", 2.0))
+        assert d._locating_train is None
+        assert model.train_position["S"] == "I"
+        assert d._block_manager._reserved_by["BLK_EI"] == "S"
+        tc.handle_command.assert_awaited_with(TRN_A_HUB, 60)

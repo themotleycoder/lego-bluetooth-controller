@@ -35,6 +35,14 @@ class SwitchType(Enum):
     MANUAL = "manual"  # hand-set, fixed position
 
 
+class LocateStatus(Enum):
+    """Outcome of feeding one tag read to an unlocalised train."""
+
+    LOCATED = "located"
+    NEED_MORE_READS = "need_more_reads"  # direction still ambiguous (smart-drive)
+    OFF_ROUTE = "off_route"  # sensor isn't on a fixed-route train's route
+
+
 class Direction(Enum):
     """Which way a train is moving through a bidirectional edge."""
 
@@ -202,6 +210,10 @@ class TrackModel:
         # first tag read -- see localise().
         self._train_localised: dict[str, bool] = {}
         self._train_locate_on_start: dict[str, bool] = {}
+        # Smart-drive localisation: each hypothesis is (edge_id, exit_switch,
+        # sensor_id) -- the train's nose is on that edge, last read that sensor,
+        # and is heading out of the edge via exit_switch.
+        self._train_locate_hyps: dict[str, set[tuple[str, str, int]]] = {}
 
         self._build()
 
@@ -509,9 +521,10 @@ class TrackModel:
         """
         Register a train, either with a fixed cyclic route or in smart-drive mode.
 
-        With `locate_on_start` (fixed routes only) the train's position is
-        treated as unknown until localise() is called, instead of assuming it
-        sits at its route's first switch.
+        With `locate_on_start` the train's position is treated as unknown
+        until locate_read() resolves it (one read for a fixed route, usually
+        two for smart-drive), instead of assuming it sits at its route's first
+        switch (or `start_switch`).
 
         `route` is required unless `smart_drive=True`, in which case the train
         instead picks its next edge dynamically (see _choose_next_edge) --
@@ -550,9 +563,9 @@ class TrackModel:
         self._train_tick[train_id] = 0
         self._train_last_edge[train_id] = None
         self._train_last_confirmed_edge.pop(train_id, None)
-        locate = locate_on_start and bool(route) and not smart_drive
-        self._train_locate_on_start[train_id] = locate
-        self._train_localised[train_id] = not locate
+        self._train_locate_on_start[train_id] = locate_on_start
+        self._train_localised[train_id] = not locate_on_start
+        self._train_locate_hyps.pop(train_id, None)
 
     def reset_train(self, train_id: str) -> None:
         """
@@ -612,6 +625,121 @@ class TrackModel:
         self._train_localised[train_id] = True
         self.mark_tag_seen(train_id, timestamp)
         return edge
+
+    def locate_read(
+        self, train_id: str, sensor_id: int, timestamp: float
+    ) -> tuple[LocateStatus, Optional[Edge]]:
+        """
+        Feed one tag read to an unlocalised train.
+
+        Fixed-route trains resolve on the first read (see localise()).
+        Smart-drive trains have no route to fix their direction, so every read
+        narrows a set of (edge, exit switch) hypotheses; the train is located
+        once one remains. A read consistent with none of them (a missed tag)
+        restarts the search from that read.
+        """
+        train = self.trains.get(train_id)
+        if train is None:
+            return LocateStatus.OFF_ROUTE, None
+        if not self.is_smart_drive(train_id):
+            edge = self.localise(train_id, sensor_id, timestamp)
+            if edge is None:
+                return LocateStatus.OFF_ROUTE, None
+            return LocateStatus.LOCATED, edge
+
+        edge = self.sensor_on_edge(sensor_id)
+        if edge is None:
+            return LocateStatus.OFF_ROUTE, None
+        previous = self._train_locate_hyps.get(train_id, set())
+        hyps = self._advance_hypotheses(previous, sensor_id, edge)
+        if previous and not hyps:
+            hyps = self._initial_hypotheses(sensor_id, edge)
+        self._train_locate_hyps[train_id] = hyps
+        if len(hyps) != 1:
+            return LocateStatus.NEED_MORE_READS, None
+
+        edge_id, exit_switch, _ = next(iter(hyps))
+        located = self.edges[edge_id]
+        self._train_locate_hyps.pop(train_id, None)
+        self.train_position[train_id] = exit_switch
+        self._train_last_edge[train_id] = located.id
+        self._train_last_confirmed_edge[train_id] = located.id
+        tick = self._train_tick.get(train_id, 0) + 1
+        self._train_tick[train_id] = tick
+        self._train_edge_tick.setdefault(train_id, {})[located.id] = tick
+        self._pending_edges[train_id] = []
+        self._train_localised[train_id] = True
+        self.mark_tag_seen(train_id, timestamp)
+        return LocateStatus.LOCATED, located
+
+    def _initial_hypotheses(
+        self, sensor_id: int, edge: Edge
+    ) -> set[tuple[str, str, int]]:
+        """Either direction along the edge is possible after a first read."""
+        return {
+            (edge.id, edge.to_switch, sensor_id),
+            (edge.id, edge.from_switch, sensor_id),
+        }
+
+    def _advance_hypotheses(
+        self,
+        hyps: set[tuple[str, str, int]],
+        sensor_id: int,
+        edge: Edge,
+    ) -> set[tuple[str, str, int]]:
+        """
+        Hypotheses still consistent after reading `sensor_id` on `edge`.
+
+        From a hypothesis' exit switch the train's next sensored edge is
+        reached by crossing any number of sensorless edges, never reversing.
+        A second sensor on the same edge is only consistent with the
+        direction its position in the edge's sensor order implies.
+        """
+        if not hyps:
+            return self._initial_hypotheses(sensor_id, edge)
+        result: set[tuple[str, str, int]] = set()
+        for edge_id, exit_switch, last_sensor in hyps:
+            current = self.edges[edge_id]
+            if edge.id == current.id:
+                if sensor_id == last_sensor:
+                    result.add((edge_id, exit_switch, last_sensor))
+                    continue
+                order = current.sensors
+                forward = order.index(sensor_id) > order.index(last_sensor)
+                heading_forward = exit_switch == current.to_switch
+                if forward == heading_forward:
+                    result.add((edge_id, exit_switch, sensor_id))
+                continue
+            for entered_from in self._reach_sensored_edge(
+                exit_switch, current.id, edge.id
+            ):
+                result.add((edge.id, self._other_switch(edge, entered_from), sensor_id))
+        return result
+
+    def _reach_sensored_edge(
+        self, switch_id: str, came_by: str, target_edge_id: str
+    ) -> set[str]:
+        """
+        Switches from which a train leaving `switch_id` (having arrived along
+        `came_by`) can enter `target_edge_id` as the first sensored edge it
+        crosses, passing only sensorless edges before it.
+        """
+        found: set[str] = set()
+        seen: set[tuple[str, str]] = set()
+        stack = [(switch_id, came_by)]
+        while stack:
+            at, via = stack.pop()
+            if (at, via) in seen:
+                continue
+            seen.add((at, via))
+            for candidate in self.edges_from(at):
+                if candidate.id == via:
+                    continue  # a train can't reverse along the edge it came by
+                if candidate.id == target_edge_id:
+                    found.add(at)
+                elif not candidate.sensors:
+                    stack.append((self._other_switch(candidate, at), candidate.id))
+        return found
 
     def sensor_behind_train(self, train_id: str, sensor_id: int) -> bool:
         """

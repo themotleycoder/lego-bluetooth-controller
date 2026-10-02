@@ -179,9 +179,9 @@ class Settings(BaseSettings):
     dispatcher_locate_on_start: bool = Field(
         default=False,
         description=(
-            "Fixed-route trains start unlocalised: on self-drive enable they creep "
-            "until the first tag read fixes their position, instead of assuming "
-            "they sit at their route's first switch"
+            "Trains start unlocalised: on self-drive enable they creep until tag "
+            "reads fix their position (one read for a fixed route, usually two "
+            "for smart-drive), instead of assuming a start switch"
         ),
     )
     dispatcher_locate_power: int = Field(

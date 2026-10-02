@@ -20,7 +20,7 @@ from controllers.switch_controller import SwitchController
 from controllers.train_controller import TrainController
 from dispatcher.block_manager import BlockManager
 from dispatcher.mqtt_bridge import MqttBridge, TagEvent
-from dispatcher.track_model import TagEventResult, Edge, TrackModel
+from dispatcher.track_model import Edge, LocateStatus, TagEventResult, TrackModel
 from utils.logging_config import get_logger
 
 logger = get_logger(__name__)
@@ -394,11 +394,17 @@ class Dispatcher:
         First tag read of a locating train: fix its position, take over the
         block it is on, then hand it to normal block-protected running.
         """
-        edge = self._track_model.localise(train_id, sensor_id, time.time())
-        if edge is None:
+        status, edge = self._track_model.locate_read(train_id, sensor_id, time.time())
+        if status is LocateStatus.OFF_ROUTE:
             await self._abort_locating(
                 train_id,
                 f"sensor {sensor_id} is not on its route; move it onto the route",
+            )
+            return
+        if status is LocateStatus.NEED_MORE_READS or edge is None:
+            logger.info(
+                f"Train {train_id} read sensor {sensor_id}; direction still "
+                "ambiguous, creeping on to the next tag"
             )
             return
 
