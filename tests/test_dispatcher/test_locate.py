@@ -278,3 +278,17 @@ class TestDispatcherSmartLocating:
         assert model.train_position["S"] == "I"
         assert d._block_manager._reserved_by["BLK_EI"] == "S"
         tc.handle_command.assert_awaited_with(TRN_A_HUB, 60)
+
+
+class TestLocateHandoff:
+    async def test_train_is_stopped_before_its_first_chain_is_resumed(self):
+        settings = build_settings(
+            dispatcher_locate_power=25, dispatcher_cruise_power=60
+        )
+        d, model, _, tc, _ = build_dispatcher(build_model(), settings)
+        await d.set_self_drive("TRN-A", True)
+
+        await d._handle_tag_event(TagEvent("TRN-A", "3", 1.0))
+
+        powers = [c.args[1] for c in tc.handle_command.await_args_list]
+        assert powers == [25, 0, 60]

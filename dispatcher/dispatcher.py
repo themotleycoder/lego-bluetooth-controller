@@ -409,6 +409,10 @@ class Dispatcher:
             return
 
         self._locating_train = None
+        # Hold the train while its first chain's switches are set and verified:
+        # it is still creeping, and the nose is usually close to the next
+        # switch, so otherwise it can reach the switch before it has moved.
+        await self._stop_train(train_id)
         unavailable = await self._block_manager.claim_available(train_id, [edge])
         if unavailable:
             await self._emergency_stop_all(
@@ -425,7 +429,12 @@ class Dispatcher:
             train_id, self._track_model.next_block_chain_for_train(train_id)
         )
         # Trains held back while this one was locating can go again.
-        await self._resume_all_after_emergency()
+        for other in list(self._track_model.trains):
+            if other != train_id:
+                chain = self._pending_chain.get(
+                    other
+                ) or self._track_model.next_block_chain_for_train(other)
+                await self._attempt_advance(other, chain)
 
     async def reset(self) -> Dict[str, str]:
         """
