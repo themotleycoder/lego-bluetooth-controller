@@ -984,6 +984,33 @@ class TrackModel:
         target = self.sensor_on_edge(sensor_id)
         return chain if target is not None and target in chain else None
 
+    def chain_is_next_for(self, train_id: str, chain: list[Edge]) -> bool:
+        """
+        True if `chain` is a legal next move for a smart-drive train: it starts
+        from the train's current switch, doesn't reverse the edge it just
+        drove, obeys the switch geometry and ends where it can be confirmed.
+        """
+        position = self.train_position.get(train_id)
+        if position is None or not chain or not chain[-1].sensors:
+            return False
+        last_edge_id = self._train_last_edge.get(train_id)
+        here = position
+        previous = last_edge_id
+        for edge in chain:
+            if edge not in self.edges_from(here) or edge.id == previous:
+                return False
+            if previous is not None:
+                arrival = self._arrival_port(previous, here)
+                if (
+                    arrival is not None
+                    and arrival != SwitchPort.TRUNK
+                    and self._departure_port(edge, here) != SwitchPort.TRUNK
+                ):
+                    return False
+            here = self._other_switch(edge, here)
+            previous = edge.id
+        return True
+
     def switches_reserved_from(self, train_id: str) -> set[str]:
         """
         Switches `train_id` must not flip ahead of time: any switch needed by

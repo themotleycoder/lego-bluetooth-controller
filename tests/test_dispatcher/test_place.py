@@ -152,3 +152,64 @@ class TestDispatcherPlacement:
 
         assert not d._emergency
         assert model.train_position["TRN-A"] == "I"
+
+
+class TestBindingPlan:
+    async def test_granting_a_chain_records_the_pre_set_plan(self):
+        d, model, *_ = build_dispatcher(build_model())
+        await d.place_train("TRN-B", "BK", "B")
+
+        await d.set_self_drive("TRN-B", True)  # grants BD, pre-sets what follows
+
+        planned = d._planned_chain["TRN-B"]
+        assert [e.id for e in planned] == [
+            e.id for e in model.lookahead_chain("TRN-B", 1)
+        ]
+
+    async def test_a_planned_chain_overrides_a_fresh_choice(self):
+        d, model, *_ = build_dispatcher(build_model())
+        await d.place_train("TRN-B", "EI", "I")
+        fresh = model.next_block_chain_for_train("TRN-B")
+        plan = [model.edges["IK"], model.edges["BK"]]
+        assert [e.id for e in fresh] != ["IK", "BK"]  # would otherwise differ
+        d._planned_chain["TRN-B"] = plan
+        await d.set_self_drive("TRN-B", True)
+
+        assert d._block_manager.holder_of("BLK_IK") == "TRN-B"
+        assert d._block_manager.holder_of("BLK_BK") == "TRN-B"
+        assert d._block_manager.holder_of("BLK_FI") is None
+
+    async def test_a_waiting_train_keeps_its_plan_when_a_block_is_busy(self):
+        d, model, _, tc, _ = build_dispatcher(build_model())
+        await d.place_train("TRN-A", "DE_S", "E")
+        await d.place_train("TRN-B", "EI", "I")
+        # TRN-A is on DE_S heading E; give TRN-B a plan through a block TRN-A holds
+        await d._block_manager.claim_available("TRN-A", [model.edges["BK"]])
+        d._planned_chain["TRN-B"] = [model.edges["IK"], model.edges["BK"]]
+
+        await d.set_self_drive("TRN-B", True)
+
+        assert not model.is_moving("TRN-B")  # waits for BK
+        assert [e.id for e in d._planned_chain["TRN-B"]] == [
+            "IK",
+            "BK",
+        ]  # not re-decided
+
+    async def test_an_illegal_plan_is_dropped_for_the_fresh_choice(self):
+        d, model, *_ = build_dispatcher(build_model())
+        await d.place_train("TRN-B", "EI", "I")
+        d._planned_chain["TRN-B"] = [model.edges["DE_S"]]  # not from switch I
+
+        await d.set_self_drive("TRN-B", True)
+
+        assert (
+            "TRN-B" not in d._planned_chain or d._planned_chain["TRN-B"][0].id != "DE_S"
+        )
+        assert model.is_moving("TRN-B")
+
+    async def test_fixed_route_trains_ignore_plans(self):
+        d, model, *_ = build_dispatcher(build_model())
+        await d.place_train("TRN-A", "DE_S", "E")
+        d._planned_chain["TRN-A"] = [model.edges["EI"], model.edges["IK"]]
+        chain = [model.edges["EI"]]
+        assert d._bound_chain("TRN-A", chain) is chain

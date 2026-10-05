@@ -71,6 +71,12 @@ class Dispatcher:
         # Trains stopped (blocks and granted chain kept) only so another train
         # can locate; they resume when it finishes.
         self._paused_for_locate: List[str] = []
+        # The chain a smart-drive train's next switches were pre-set for. It is
+        # binding: the train's next request uses it rather than re-deciding,
+        # because a different choice (blocks that were free at preview time
+        # aren't any more) would leave the physical switches set for another
+        # path. Cleared when the chain is granted.
+        self._planned_chain: Dict[str, List[Edge]] = {}
         self._locate_started_at = 0.0
 
     @property
@@ -241,7 +247,16 @@ class Dispatcher:
             f"Train {train_id} read sensor {sensor_id} without confirming the "
             "sensor before it; treating the earlier read as missed"
         )
+        # The chain after the recovered one is what the train's switches were
+        # pre-set for two chains ahead; it becomes the binding plan.
+        after = (
+            self._track_model.lookahead_chain(train_id, 2)
+            if self._track_model.is_smart_drive(train_id)
+            else None
+        )
         self._track_model.extend_pending_chain(train_id, chain)
+        if after:
+            self._planned_chain[train_id] = list(after)
         return self._track_model.record_tag_event(train_id, sensor_id, received_at)
 
     async def _attempt_advance(
@@ -256,6 +271,7 @@ class Dispatcher:
             return
         if self._locating_train not in (None, train_id):
             return
+        chain = self._bound_chain(train_id, chain)
         if not chain:
             logger.warning(
                 f"Train {train_id} has no way onward from "
@@ -293,8 +309,32 @@ class Dispatcher:
 
         self._track_model.grant_pending_chain(train_id, chain)
         self._pending_chain.pop(train_id, None)
+        self._planned_chain.pop(train_id, None)
         await self._resume_train(train_id)
         await self._preset_next_chain_switches(train_id)
+
+    def _bound_chain(
+        self, train_id: str, chain: Optional[List[Edge]]
+    ) -> Optional[List[Edge]]:
+        """
+        The chain a smart-drive train must take: the one its switches were
+        pre-set for, if that is still a legal move from where it is, else the
+        freshly chosen `chain`.
+        """
+        if not self._track_model.is_smart_drive(train_id):
+            return chain
+        planned = self._planned_chain.get(train_id)
+        if not planned:
+            return chain
+        if not self._track_model.chain_is_next_for(train_id, planned):
+            self._planned_chain.pop(train_id, None)
+            return chain
+        if chain and [e.id for e in chain] != [e.id for e in planned]:
+            logger.info(
+                f"Train {train_id} keeps its pre-set plan {[e.id for e in planned]} "
+                f"instead of {[e.id for e in chain]}"
+            )
+        return planned
 
     def _still_wanted(self, train_id: str) -> bool:
         """
@@ -338,6 +378,8 @@ class Dispatcher:
                 f"Train {train_id} pre-setting switches for chain "
                 f"{[e.id for e in chain]} ({ahead} ahead)"
             )
+            if ahead == 1 and self._track_model.is_smart_drive(train_id):
+                self._planned_chain[train_id] = list(chain)
             ok = await self._block_manager.set_switches_for_chain(
                 chain, self._switch_controller, exclude=set(exclude)
             )
@@ -388,6 +430,7 @@ class Dispatcher:
                 self._locating_train = None
             if train_id in self._paused_for_locate:
                 self._paused_for_locate.remove(train_id)
+            self._planned_chain.pop(train_id, None)
             await self._stop_train(train_id)
             self._awaiting_release.pop(train_id, None)
             retry_trains = await self._block_manager.release_all(train_id)
@@ -527,6 +570,7 @@ class Dispatcher:
         self._awaiting_release.clear()
         self._locating_train = None
         self._paused_for_locate.clear()
+        self._planned_chain.clear()
         self._block_manager.reset()
         for train_id in list(self._track_model.trains):
             self._track_model.reset_train(train_id)
