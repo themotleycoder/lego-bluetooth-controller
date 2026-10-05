@@ -393,3 +393,29 @@ class TestNoWayOnward:
         assert model.train_position["S"] == "C"
         assert not model.is_moving("S")
         assert "no way onward" in caplog.text
+
+
+class TestInvertedSwitch:
+    async def test_inverted_switch_gets_the_opposite_command(self):
+        model = build_smart_model()
+        model.configure_switch_wiring(
+            "G", hub_id=1, port_name="SWITCH_A", inverted=True
+        )
+        d, model, _, _, sc = build_dispatcher(model)
+        bg = [model.edges["BG"]]  # needs G on diverge
+
+        await d._block_manager.set_switches_for_chain(bg, sc)
+
+        sent = {
+            (c.args[0], c.args[1], c.args[2])
+            for c in sc.send_command_with_retry.await_args_list
+        }
+        assert (1, "SWITCH_A", 0) in sent  # diverge -> sent as straight
+
+    async def test_normal_switch_is_unchanged(self):
+        d, model, _, _, sc = build_dispatcher(build_smart_model())
+        await d._block_manager.set_switches_for_chain([model.edges["BG"]], sc)
+        sent = {
+            (c.args[1], c.args[2]) for c in sc.send_command_with_retry.await_args_list
+        }
+        assert ("SWITCH_A", 1) in sent  # G is hub 4 in this wiring; diverge stays 1

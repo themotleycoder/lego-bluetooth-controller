@@ -25,8 +25,11 @@ def build_dispatcher(
     settings = settings or get_settings()
     track_model = TrackModel()
 
+    inverted = settings.switch_inverted_set
     for switch_id, (hub_id, port_name) in settings.switch_wiring_dict.items():
-        track_model.configure_switch_wiring(switch_id, hub_id, port_name)
+        track_model.configure_switch_wiring(
+            switch_id, hub_id, port_name, inverted=switch_id in inverted
+        )
     for sensor_id, uid in settings.sensor_uid_mapping_dict.items():
         track_model.configure_sensor_uid(sensor_id, uid)
 

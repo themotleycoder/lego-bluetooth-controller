@@ -252,8 +252,9 @@ class BlockManager:
                 logger.error(f"Switch {switch_id} has no configured BLE wiring")
                 return False
 
+            position = int(diverge != switch.inverted)
             success = await switch_controller.send_command_with_retry(
-                switch.hub_id, switch.port_name, int(diverge)
+                switch.hub_id, switch.port_name, position
             )
             if not success:
                 logger.error(

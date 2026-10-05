@@ -68,6 +68,9 @@ class Switch:
     port_name: Optional[str] = (
         None  # e.g. "SWITCH_A", matches SwitchController's convention
     )
+    # True if the motor is mounted so that the command for straight throws the
+    # switch diverge and vice versa; the dispatcher then sends the opposite.
+    inverted: bool = False
 
     def __repr__(self) -> str:
         return f"SW_{self.id}({self.switch_type.value})"
@@ -475,13 +478,19 @@ class TrackModel:
     # ------------------------------------------------------------------
 
     def configure_switch_wiring(
-        self, switch_id: str, hub_id: int, port_name: str
+        self,
+        switch_id: str,
+        hub_id: int,
+        port_name: str,
+        inverted: bool = False,
     ) -> None:
         """Attach BLE addressing to a motorized switch (from dispatcher config)."""
         switch = self.switches.get(switch_id)
         if switch is None:
             raise KeyError(f"Unknown switch id: {switch_id}")
-        self.switches[switch_id] = replace(switch, hub_id=hub_id, port_name=port_name)
+        self.switches[switch_id] = replace(
+            switch, hub_id=hub_id, port_name=port_name, inverted=inverted
+        )
 
     def configure_sensor_uid(self, sensor_id: int, uid: str) -> None:
         """Attach a physical RFID UID to a sensor (from dispatcher config)."""

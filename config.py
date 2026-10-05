@@ -270,6 +270,20 @@ class Settings(BaseSettings):
             wiring[switch_id.strip()] = (int(hub_id.strip()), port_name.strip())
         return wiring
 
+    switch_inverted: str = Field(
+        default="",
+        description=(
+            "Comma-separated ids of motorized switches whose straight/diverge "
+            "are physically swapped relative to their command, e.g. 'G'. The "
+            "dispatcher sends the opposite position to these."
+        ),
+    )
+
+    @property
+    def switch_inverted_set(self) -> Set[str]:
+        """Parse switch_inverted into a set of switch ids."""
+        return {s.strip() for s in self.switch_inverted.split(",") if s.strip()}
+
     sensor_uid_mapping: str = Field(
         default="",
         description=(
