@@ -338,7 +338,7 @@ class SwitchController:
                     hub_id, switch_name, position, timeout=2.0
                 ):
                     logger.info(
-                        f"Switch {switch_name} successfully changed to "
+                        f"Switch {switch_name} (hub {hub_id}) successfully changed to "
                         f"{'DIVERGING' if position else 'STRAIGHT'}"
                     )
                     self.reliability_stats[switch_name]["successes"] += 1

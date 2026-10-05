@@ -378,3 +378,18 @@ class TestLookaheadDepth:
         # BD needs D; the next chain (DE_S) needs E, which is pre-set ahead
         hubs = {c.args[0] for c in sc.send_command_with_retry.await_args_list}
         assert 2 in hubs  # E, for the next chain (D->E straight)
+
+
+class TestNoWayOnward:
+    async def test_locating_into_a_manual_switch_dead_end_holds_and_says_why(
+        self, caplog
+    ):
+        d, model, _, tc, _ = build_dispatcher(build_smart_model())
+        await d.set_self_drive("S", True)
+        await d._handle_tag_event(TagEvent("S", "13", 1.0))  # F-G
+        with caplog.at_level("WARNING"):
+            await d._handle_tag_event(TagEvent("S", "11", 2.0))  # C-F, toward C
+
+        assert model.train_position["S"] == "C"
+        assert not model.is_moving("S")
+        assert "no way onward" in caplog.text

@@ -254,15 +254,18 @@ class Dispatcher:
         if self._locating_train not in (None, train_id):
             return
         if not chain:
+            logger.warning(
+                f"Train {train_id} has no way onward from "
+                f"{self._track_model.train_position.get(train_id)}; holding it "
+                "(a manual switch's branch can't be set -- reposition the train "
+                "or hand-set the switch)"
+            )
             if self._track_model.is_moving(train_id):
-                logger.warning(
-                    f"Train {train_id} has no way onward from "
-                    f"{self._track_model.train_position.get(train_id)}; stopping it"
-                )
                 await self._stop_train(train_id)
             return
 
         self._pending_chain[train_id] = chain
+        logger.info(f"Train {train_id} requesting chain {[e.id for e in chain]}")
 
         granted = await self._block_manager.request_entry(train_id, chain)
         if not granted:
@@ -304,6 +307,10 @@ class Dispatcher:
             chain = self._track_model.lookahead_chain(train_id, ahead)
             if not chain:
                 return
+            logger.info(
+                f"Train {train_id} pre-setting switches for chain "
+                f"{[e.id for e in chain]} ({ahead} ahead)"
+            )
             ok = await self._block_manager.set_switches_for_chain(
                 chain, self._switch_controller, exclude=set(exclude)
             )
