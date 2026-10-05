@@ -10,6 +10,10 @@ from uselect import poll
 # reading could be arbitrarily stale for a switch that rarely gets thrown.
 BATTERY_REPORT_INTERVAL_MS = 15000
 
+# Steady duty (percent) that keeps a switch thrown to diverge against its
+# return spring, applied after the throw pulse until the next command.
+DIVERGE_HOLD_POWER = 35
+
 # Initialize hub. Commands/status now travel over the Pybricks GATT
 # connection (stdin/stdout) instead of broadcast/observe -- see
 # controllers/switch_controller.py for the host side of this protocol.
@@ -67,13 +71,20 @@ def set_switch_position(motor, switch_name, position):
     # The straight throw (position 0) needs a longer, stronger pulse than
     # diverge: at 85% for 300 ms it stopped short on hub 1's G switch, leaving
     # trains to take the diverge leg (observed 2026-10-05).
+    #
+    # Diverge doesn't stay put: the switch springs back to straight once the
+    # pulse ends (brake() has no holding torque against a spring), so a train
+    # arrived to find G straight right after a successful "diverge" command.
+    # Keep a light steady push on the motor after a diverge throw so it holds
+    # until the next command.
     if position:
         motor.dc(-85)
         wait(300)
+        motor.dc(-DIVERGE_HOLD_POWER)
     else:
         motor.dc(100)
         wait(500)
-    motor.brake()
+        motor.brake()
 
     # Update position tracking
     switch_positions[switch_name] = position
