@@ -63,8 +63,16 @@ def set_switch_position(motor, switch_name, position):
     # relative to that assumption, confirmed on real hardware 2026-08-17:
     # commanding STRAIGHT physically threw the switch to DIVERGE and
     # vice versa on both ports.
-    motor.dc(-85 if position else 85)
-    wait(300)
+    #
+    # The straight throw (position 0) needs a longer, stronger pulse than
+    # diverge: at 85% for 300 ms it stopped short on hub 1's G switch, leaving
+    # trains to take the diverge leg (observed 2026-10-05).
+    if position:
+        motor.dc(-85)
+        wait(300)
+    else:
+        motor.dc(100)
+        wait(500)
     motor.brake()
 
     # Update position tracking
