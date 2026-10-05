@@ -328,3 +328,30 @@ class TestSmartDrivePresetNextChain:
         }
         assert (2, 0) in sent  # E (hub 2 in the test wiring) -> straight
         assert all(hub != 1 for hub, _ in sent)
+
+
+class TestSmartDriveMissedRead:
+    async def _running(self):
+        d, model, _, tc, sc = build_dispatcher(build_smart_model())
+        await d.set_self_drive("S", True)
+        await d._handle_tag_event(TagEvent("S", "8", 1.0))
+        await d._handle_tag_event(TagEvent("S", "1", 2.0))  # located on BD at D
+        await d._handle_tag_event(TagEvent("S", "3", 3.0))  # DE_S confirmed
+        return d, model
+
+    async def test_skipping_one_tag_on_the_predicted_chain_is_tolerated(self):
+        d, model = await self._running()
+        predicted = model.lookahead_chain("S")
+        assert predicted and model.has_pending_edges("S")
+
+        # The pending edge's tag (10) is never reported; the next one is
+        await d._handle_tag_event(TagEvent("S", str(predicted[-1].sensors[0]), 4.0))
+
+        assert not d._emergency
+        assert not model.has_pending_edges("S") or model.is_moving("S")
+
+    async def test_a_tag_off_the_predicted_chain_still_stops_everything(self):
+        d, model = await self._running()
+        assert "CF" not in {e.id for e in model.lookahead_chain("S")}
+        await d._handle_tag_event(TagEvent("S", "11", 4.0))  # C-F: nowhere near
+        assert d._emergency

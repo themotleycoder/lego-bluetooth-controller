@@ -296,11 +296,7 @@ class Dispatcher:
         it is actually granted. Switches the current chain or another train
         depends on are left alone.
         """
-        chain = (
-            self._track_model.preview_next_chain_smart_drive(train_id)
-            if self._track_model.is_smart_drive(train_id)
-            else self._track_model.lookahead_chain(train_id)
-        )
+        chain = self._track_model.lookahead_chain(train_id)
         if not chain:
             return
         exclude = self._track_model.switches_reserved_from(train_id)

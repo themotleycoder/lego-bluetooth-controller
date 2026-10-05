@@ -870,12 +870,16 @@ class TrackModel:
 
     def lookahead_chain(self, train_id: str) -> Optional[list[Edge]]:
         """
-        The chain a fixed-route train would be granted *after* its current
-        pending one, or None for smart-drive trains (whose path is chosen
-        dynamically) and trains without a route.
+        The chain a train would be granted *after* its current pending one,
+        or None for trains without a route. For a smart-drive train this is
+        a prediction (see preview_next_chain_smart_drive) -- the same chain
+        its switches are pre-set for, so a missed read can be recovered from
+        it.
         """
         train = self.trains.get(train_id)
-        if train is None or self.is_smart_drive(train_id) or not train.route:
+        if train is not None and self.is_smart_drive(train_id):
+            return self.preview_next_chain_smart_drive(train_id)
+        if train is None or not train.route:
             return None
         pending = self._pending_edges.get(train_id, [])
         start_idx = self._train_route_index.get(train_id, 0) + len(pending)
@@ -1106,8 +1110,9 @@ class TrackModel:
         pending one, assuming the pending edges are confirmed.
 
         Only a prediction -- the real choice is made when the pending chain
-        confirms and depends on which blocks are free then -- so it is used
-        to pre-set switches (best effort), never to confirm a missed read.
+        confirms and depends on which blocks are free then. It is what the
+        next chain's switches are pre-set to, so a train that missed a tag
+        has physically followed it.
         """
         position = self.train_position.get(train_id)
         if position is None or not self.is_smart_drive(train_id):
