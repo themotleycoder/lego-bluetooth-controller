@@ -217,11 +217,24 @@ class TestClaimAvailable:
         bd, de_s = model.edges["BD"], model.edges["DE_S"]
         assert await manager.request_entry("B", [de_s])
 
-        unavailable = await manager.claim_available("A", [bd, de_s])
+        far_edge = model.edges["IK"]  # touches neither of B's switches (D, E)
+
+        unavailable = await manager.claim_available("A", [far_edge, de_s])
 
         assert unavailable == [de_s]
-        assert model.blocks["BLK_BD"].occupied_by == "A"
+        assert model.blocks["BLK_IK"].occupied_by == "A"
         assert model.blocks["BLK_DE_S"].occupied_by == "B"
+
+    async def test_an_edge_touching_a_held_switch_is_unavailable_too(self):
+        model = TrackModel()
+        manager = BlockManager(model)
+        bd, de_s = model.edges["BD"], model.edges["DE_S"]
+        assert await manager.request_entry("B", [de_s])  # B owns switches D and E
+
+        unavailable = await manager.claim_available("A", [bd])  # BD touches D
+
+        assert unavailable == [bd]
+        assert model.blocks["BLK_BD"].occupied_by is None
 
     async def test_does_not_queue_on_a_held_block(self):
         model = TrackModel()
@@ -232,3 +245,79 @@ class TestClaimAvailable:
         await manager.claim_available("A", [de_s])
 
         assert await manager.release("B", [de_s]) == []
+
+
+class TestSwitchLocks:
+    async def test_a_chain_through_a_switch_another_train_holds_is_denied(self):
+        model = TrackModel()
+        manager = BlockManager(model)
+        assert await manager.request_entry("A", [model.edges["DE_S"]])  # D, E
+
+        assert not await manager.request_entry("B", [model.edges["BD"]])  # B, D
+
+        assert manager.switch_holder("D") == "A"
+
+    async def test_two_trains_on_edges_sharing_no_switch_are_both_granted(self):
+        model = TrackModel()
+        manager = BlockManager(model)
+        assert await manager.request_entry("A", [model.edges["DE_S"]])
+        assert await manager.request_entry("B", [model.edges["IK"]])
+
+    async def test_an_approach_from_a_different_edge_is_denied(self):
+        """The 2026-10-05 crash: A held EI (so switch I); B came in along FI."""
+        model = TrackModel()
+        manager = BlockManager(model)
+        assert await manager.request_entry("A", [model.edges["EI"]])  # E, I
+
+        assert not await manager.request_entry(
+            "B", [model.edges["FI"], model.edges["IK"]]
+        )
+
+    async def test_releasing_the_blocks_frees_the_switch_and_wakes_the_waiter(self):
+        model = TrackModel()
+        manager = BlockManager(model)
+        de_s, bd = model.edges["DE_S"], model.edges["BD"]
+        await manager.request_entry("A", [de_s])
+        assert not await manager.request_entry("B", [bd])
+
+        retries = await manager.release("A", [de_s])
+
+        assert manager.switch_holder("D") is None
+        assert retries == ["B"]
+        assert await manager.request_entry("B", [bd])
+
+    async def test_a_switch_stays_held_while_the_train_holds_any_edge_touching_it(self):
+        model = TrackModel()
+        manager = BlockManager(model)
+        bd, de_s = model.edges["BD"], model.edges["DE_S"]
+        await manager.request_entry("A", [bd, de_s])
+
+        await manager.release("A", [bd])  # BD gone, DE_S (touching D) still held
+
+        assert manager.switch_holder("D") == "A"
+        assert manager.switch_holder("B") is None  # only BD touched B
+
+    async def test_a_train_may_pass_through_its_own_switches(self):
+        model = TrackModel()
+        manager = BlockManager(model)
+        await manager.request_entry("A", [model.edges["BD"]])
+        assert await manager.request_entry("A", [model.edges["DE_S"]])
+
+    async def test_release_all_and_reset_free_every_switch(self):
+        model = TrackModel()
+        manager = BlockManager(model)
+        await manager.request_entry("A", [model.edges["DE_S"]])
+        await manager.release_all("A")
+        assert manager.switch_holder("D") is None and manager.switch_holder("E") is None
+
+        await manager.request_entry("B", [model.edges["EI"]])
+        manager.reset()
+        assert manager.switch_holder("I") is None
+
+    async def test_edge_conflict_reports_the_holding_train(self):
+        model = TrackModel()
+        manager = BlockManager(model)
+        await manager.request_entry("A", [model.edges["DE_S"]])
+        assert manager.edge_conflict("B", model.edges["BD"]) == "A"  # via switch D
+        assert manager.edge_conflict("A", model.edges["BD"]) is None
+        assert manager.edge_conflict("B", model.edges["IK"]) is None

@@ -26,6 +26,13 @@ class BlockManager:
     order of arrival) and surfaced again via `release()` once the block
     frees. When more than one train is queued for the same block,
     `resolve_contention` breaks the tie.
+
+    Switches are locked too. A switch belongs to no block, so a train waiting
+    right at one (nose in the junction) was invisible to a train approaching
+    it along another edge, and they collided. A train therefore owns every
+    switch at an end of any edge it holds, and a chain is only granted if all
+    the switches it touches are free or already the train's own. Switch locks
+    are released with the blocks that justify them.
     """
 
     def __init__(self, track_model: TrackModel) -> None:
@@ -33,6 +40,36 @@ class BlockManager:
         self._track_model = track_model
         self._reserved_by: Dict[str, str] = {}
         self._pending: Dict[str, List[str]] = {}
+        self._switch_owner: Dict[str, str] = {}
+        self._switch_pending: Dict[str, List[str]] = {}
+
+    @staticmethod
+    def _switches_of(edges: List[Edge]) -> List[str]:
+        """Every switch at an end of any of `edges`, in order, without repeats."""
+        found: List[str] = []
+        for edge in edges:
+            for switch_id in (edge.from_switch, edge.to_switch):
+                if switch_id not in found:
+                    found.append(switch_id)
+        return found
+
+    def switch_holder(self, switch_id: str) -> Optional[str]:
+        """The train currently owning `switch_id`, or None if it is free."""
+        return self._switch_owner.get(switch_id)
+
+    def edge_conflict(self, train_id: str, edge: Edge) -> Optional[str]:
+        """
+        A train other than `train_id` holding `edge`'s block or either switch
+        at its ends, or None if the edge is free for `train_id` to be on.
+        """
+        owner = self._reserved_by.get(edge.block) if edge.block else None
+        if owner not in (None, train_id):
+            return owner
+        for switch_id in (edge.from_switch, edge.to_switch):
+            owner = self._switch_owner.get(switch_id)
+            if owner not in (None, train_id):
+                return owner
+        return None
 
     async def request_entry(self, train_id: str, chain: List[Edge]) -> bool:
         """
@@ -53,10 +90,19 @@ class BlockManager:
             if owner is not None and owner != train_id:
                 self._queue(edge.block, train_id)
                 return False
+        for switch_id in self._switches_of(chain):
+            owner = self._switch_owner.get(switch_id)
+            if owner is not None and owner != train_id:
+                logger.info(
+                    f"Train {train_id} waits: switch {switch_id} is held by {owner}"
+                )
+                self._queue_switch(switch_id, train_id)
+                return False
 
         for edge in chain:
             if edge.block:
                 self._grant(edge.block, train_id)
+        self._grant_switches(train_id, chain)
         return True
 
     async def try_claim(self, train_id: str, chain: List[Edge]) -> bool:
@@ -74,9 +120,14 @@ class BlockManager:
             owner = self._reserved_by.get(edge.block)
             if owner is not None and owner != train_id:
                 return False
+        for switch_id in self._switches_of(chain):
+            owner = self._switch_owner.get(switch_id)
+            if owner is not None and owner != train_id:
+                return False
         for edge in chain:
             if edge.block:
                 self._grant(edge.block, train_id)
+        self._grant_switches(train_id, chain)
         return True
 
     def holder_of(self, block_id: str) -> Optional[str]:
@@ -94,12 +145,48 @@ class BlockManager:
         for edge in edges:
             if not edge.block:
                 continue
-            owner = self._reserved_by.get(edge.block)
-            if owner is not None and owner != train_id:
+            if self.edge_conflict(train_id, edge) is not None:
                 unavailable.append(edge)
             else:
                 self._grant(edge.block, train_id)
+                self._grant_switches(train_id, [edge])
         return unavailable
+
+    def _grant_switches(self, train_id: str, edges: List[Edge]) -> None:
+        for switch_id in self._switches_of(edges):
+            self._switch_owner[switch_id] = train_id
+            waiting = self._switch_pending.get(switch_id)
+            if waiting and train_id in waiting:
+                waiting.remove(train_id)
+
+    def _queue_switch(self, switch_id: str, train_id: str) -> None:
+        waiting = self._switch_pending.setdefault(switch_id, [])
+        if train_id not in waiting:
+            waiting.append(train_id)
+
+    def _release_unneeded_switches(self, train_id: str) -> List[str]:
+        """
+        Free every switch `train_id` owns that no edge it still holds touches,
+        returning the queued trains (one per freed switch, first come first
+        served) that should retry now.
+        """
+        still_held: List[Edge] = []
+        for block_id, owner in self._reserved_by.items():
+            if owner != train_id:
+                continue
+            block = self._track_model.blocks.get(block_id)
+            if block:
+                still_held.extend(self._track_model.edges[e] for e in block.edge_ids)
+        needed = set(self._switches_of(still_held))
+        retries: List[str] = []
+        for switch_id in [s for s, o in self._switch_owner.items() if o == train_id]:
+            if switch_id in needed:
+                continue
+            del self._switch_owner[switch_id]
+            waiting = self._switch_pending.get(switch_id)
+            if waiting:
+                retries.append(waiting.pop(0))
+        return retries
 
     def _grant(self, block_id: str, train_id: str) -> None:
         self._reserved_by[block_id] = train_id
@@ -192,6 +279,9 @@ class BlockManager:
             winner = self._release_block(edge.block, train_id, edge)
             if winner and winner not in retries:
                 retries.append(winner)
+        for winner in self._release_unneeded_switches(train_id):
+            if winner not in retries:
+                retries.append(winner)
         return retries
 
     async def release_all(self, train_id: str) -> List[str]:
@@ -213,6 +303,9 @@ class BlockManager:
             winner = self._release_block(block_id, train_id)
             if winner and winner not in retries:
                 retries.append(winner)
+        for winner in self._release_unneeded_switches(train_id):
+            if winner not in retries:
+                retries.append(winner)
         return retries
 
     def reset(self) -> None:
@@ -221,6 +314,8 @@ class BlockManager:
             self._track_model.free_block(block_id)
         self._reserved_by.clear()
         self._pending.clear()
+        self._switch_owner.clear()
+        self._switch_pending.clear()
 
     async def set_switches_for_chain(
         self,

@@ -618,10 +618,11 @@ class Dispatcher:
             raise DispatcherBusyError(
                 f"Train {train_id} is moving or locating; stop it before placing it"
             )
-        holder = self._block_manager.holder_of(edge.block)
-        if holder not in (None, train_id):
+        holder = self._block_manager.edge_conflict(train_id, edge)
+        if holder is not None:
             raise DispatcherBusyError(
-                f"{edge_id} is held by {holder}; it can't also be where {train_id} is"
+                f"{edge_id} (or a switch at its ends) is held by {holder}; it can't "
+                f"also be where {train_id} is"
             )
         # Drop whatever the train held from before, then take its real edge.
         retry_trains = await self._block_manager.release_all(train_id)

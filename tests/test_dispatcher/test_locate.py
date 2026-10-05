@@ -147,7 +147,8 @@ class TestDispatcherLocating:
         await d.set_self_drive("TRN-B", True)
         tc.handle_command.reset_mock()
 
-        await d._handle_tag_event(TagEvent("TRN-B", "1", 2.0))  # B located on BD
+        # B located on BK: no switch shared with TRN-A, which holds DE_S and EI
+        await d._handle_tag_event(TagEvent("TRN-B", "5", 2.0))
 
         assert model.is_localised("TRN-B")
         assert model.is_moving("TRN-A")

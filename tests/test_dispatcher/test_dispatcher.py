@@ -183,6 +183,15 @@ class TestTagEventHandling:
         assert not model.is_block_free("BLK_BD")
         await dispatcher._handle_tag_event(TagEvent("TRN-A", "3", 3.0))
 
+        # BLK_BD is free now, but TRN-A still holds DE_S and with it switch D,
+        # which TRN-B's chain also passes through: TRN-B keeps waiting.
+        assert not model.is_block_free("BLK_DE_S")
+        assert (TRN_B_HUB, dispatcher._settings.dispatcher_cruise_power) not in [
+            c.args for c in train_controller.handle_command.await_args_list
+        ]
+
+        await dispatcher.set_self_drive("TRN-A", False)  # frees its blocks + switches
+
         train_controller.handle_command.assert_any_await(
             TRN_B_HUB, dispatcher._settings.dispatcher_cruise_power
         )
@@ -264,6 +273,13 @@ class TestSmartDriveDispatch:
         train_controller.handle_command.reset_mock()
 
         await dispatcher._handle_tag_event(TagEvent("TRN-A", "3", 3.0))
+
+        # TRN-A still holds DE_S and so switch D; TRN-B must keep waiting
+        assert (TRN_B_HUB, dispatcher._settings.dispatcher_cruise_power) not in [
+            c.args for c in train_controller.handle_command.await_args_list
+        ]
+
+        await dispatcher.set_self_drive("TRN-A", False)
 
         train_controller.handle_command.assert_any_await(
             TRN_B_HUB, dispatcher._settings.dispatcher_cruise_power
@@ -598,8 +614,10 @@ class TestMissedReadRecovery:
 
     async def test_skipping_into_a_block_held_by_another_train_stops_all(self):
         dispatcher, model, bridge, train_controller, _ = await self._kicked_off()
-        de_s = model.edges["DE_S"]
-        assert await dispatcher._block_manager.request_entry("TRN-B", [de_s])
+        # TRN-B is on DE_S already (set directly: with switch locks it could not
+        # have been granted it while TRN-A holds switch D).
+        dispatcher._block_manager._reserved_by["BLK_DE_S"] = "TRN-B"
+        model.occupy_block("BLK_DE_S", "TRN-B")
         train_controller.handle_command.reset_mock()
 
         await dispatcher._handle_tag_event(TagEvent("TRN-A", "3", time.time()))

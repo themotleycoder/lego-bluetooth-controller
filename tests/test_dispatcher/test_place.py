@@ -129,19 +129,39 @@ class TestDispatcherPlacement:
         assert d._block_manager.holder_of("BLK_DE_S") is None
         assert d._block_manager.holder_of("BLK_EI") == "TRN-A"
 
-    async def test_two_placed_trains_run_together_without_overlap(self):
+    async def test_two_placed_trains_share_the_loop_without_overlap(self):
         d, model, *_ = build_dispatcher(build_model())
-        await d.place_train("TRN-A", "DE_S", "E")
+        await d.place_train("TRN-A", "DE_S", "E")  # holds switches D and E
         await d.place_train("TRN-B", "BK", "B")
 
         await d.set_self_drive("TRN-A", True)
         await d.set_self_drive("TRN-B", True)  # no locate: nobody is paused
 
-        assert model.is_moving("TRN-A") and model.is_moving("TRN-B")
         assert d._locating_train is None
         assert not d._emergency
-        held = [t for t in d._block_manager._reserved_by.values()]
-        assert held.count("TRN-A") >= 1 and held.count("TRN-B") >= 1
+        assert model.is_moving("TRN-A")
+        # BD passes through switch D, which TRN-A still holds: TRN-B waits
+        assert not model.is_moving("TRN-B")
+        assert d._block_manager.switch_holder("D") == "TRN-A"
+
+    async def test_a_waiting_train_goes_once_the_other_releases_the_junction(self):
+        d, model, *_ = build_dispatcher(build_model())
+        await d.place_train("TRN-A", "DE_S", "E")
+        await d.place_train("TRN-B", "BK", "B")
+        await d.set_self_drive("TRN-A", True)
+        await d.set_self_drive("TRN-B", True)
+        assert not model.is_moving("TRN-B")
+
+        await d.set_self_drive("TRN-A", False)  # A leaves the layout
+
+        assert model.is_moving("TRN-B")
+
+    async def test_placing_next_to_a_held_switch_is_refused(self):
+        d, model, *_ = build_dispatcher(build_model())
+        await d.place_train("TRN-A", "DE_S", "E")  # holds D and E
+
+        with pytest.raises(DispatcherBusyError, match="held by TRN-A"):
+            await d.place_train("TRN-B", "BD", "D")  # BD touches D
 
     async def test_placed_train_reads_tags_like_a_located_one(self):
         d, model, *_ = build_dispatcher(build_model())
@@ -181,15 +201,13 @@ class TestBindingPlan:
 
     async def test_a_waiting_train_keeps_its_plan_when_a_block_is_busy(self):
         d, model, _, tc, _ = build_dispatcher(build_model())
-        await d.place_train("TRN-A", "DE_S", "E")
-        await d.place_train("TRN-B", "EI", "I")
-        # TRN-A is on DE_S heading E; give TRN-B a plan through a block TRN-A holds
-        await d._block_manager.claim_available("TRN-A", [model.edges["BK"]])
+        await d.place_train("TRN-A", "BK", "B")  # holds BK, switches B and K
+        await d.place_train("TRN-B", "EI", "I")  # holds EI, switches E and I
         d._planned_chain["TRN-B"] = [model.edges["IK"], model.edges["BK"]]
 
         await d.set_self_drive("TRN-B", True)
 
-        assert not model.is_moving("TRN-B")  # waits for BK
+        assert not model.is_moving("TRN-B")  # waits for BK / switch K
         assert [e.id for e in d._planned_chain["TRN-B"]] == [
             "IK",
             "BK",
@@ -213,3 +231,21 @@ class TestBindingPlan:
         d._planned_chain["TRN-A"] = [model.edges["EI"], model.edges["IK"]]
         chain = [model.edges["EI"]]
         assert d._bound_chain("TRN-A", chain) is chain
+
+
+class TestJunctionCrash:
+    async def test_a_train_cannot_drive_through_a_switch_another_train_waits_at(self):
+        """
+        2026-10-05: TRN-B stopped at switch I (it had just read tag 10 on EI) and
+        TRN-A, granted FI -> IK, drove through I into it.
+        """
+        model = build_model()
+        model.register_train("TRN-C", "AA:AA", smart_drive=True, locate_on_start=True)
+        d, model, *_ = build_dispatcher(model)
+        await d.place_train("TRN-B", "EI", "I")  # nose at the junction
+        await d.place_train("TRN-C", "FG", "F")  # next chain FI, IK ... through I
+
+        await d.set_self_drive("TRN-C", True)
+
+        assert not model.is_moving("TRN-C")
+        assert d._block_manager.switch_holder("I") == "TRN-B"
