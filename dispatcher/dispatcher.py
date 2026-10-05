@@ -68,6 +68,9 @@ class Dispatcher:
         self._awaiting_release: Dict[str, List[Edge]] = {}
         # The one unlocalised train currently creeping to find its position.
         self._locating_train: Optional[str] = None
+        # Trains stopped (blocks and granted chain kept) only so another train
+        # can locate; they resume when it finishes.
+        self._paused_for_locate: List[str] = []
         self._locate_started_at = 0.0
 
     @property
@@ -271,6 +274,9 @@ class Dispatcher:
         if not granted:
             await self._stop_train(train_id)
             return
+        if not self._still_wanted(train_id):
+            await self._abandon_grant(train_id, chain)
+            return
 
         switches_ok = await self._block_manager.set_switches_for_chain(
             chain, self._switch_controller
@@ -281,11 +287,32 @@ class Dispatcher:
             await self._block_manager.release(train_id, chain)
             await self._stop_train(train_id)
             return
+        if not self._still_wanted(train_id):
+            await self._abandon_grant(train_id, chain)
+            return
 
         self._track_model.grant_pending_chain(train_id, chain)
         self._pending_chain.pop(train_id, None)
         await self._resume_train(train_id)
         await self._preset_next_chain_switches(train_id)
+
+    def _still_wanted(self, train_id: str) -> bool:
+        """
+        Whether `train_id` should still be moved on after an await.
+
+        Granting a chain awaits the block manager and the switch hubs, which
+        takes a second or more; self-drive may be turned off, or a locate may
+        start, in that time.
+        """
+        return self._track_model.is_self_drive(train_id) and (
+            self._locating_train in (None, train_id)
+        )
+
+    async def _abandon_grant(self, train_id: str, chain: List[Edge]) -> None:
+        """Give back a chain that was granted but is no longer wanted."""
+        await self._block_manager.release(train_id, chain)
+        self._pending_chain.pop(train_id, None)
+        await self._stop_train(train_id)
 
     async def _preset_next_chain_switches(self, train_id: str) -> None:
         """
@@ -346,49 +373,72 @@ class Dispatcher:
         self._track_model.set_self_drive(train_id, enabled)
 
         if enabled and not self._track_model.is_localised(train_id):
+            await self._pause_others_for_locate(train_id)
             await self._start_locating(train_id)
         elif enabled:
             await self._claim_start_blocks(train_id)
             chain = self._track_model.next_block_chain_for_train(train_id)
             await self._attempt_advance(train_id, chain)
         else:
-            if train_id == self._locating_train:
+            was_locating = train_id == self._locating_train
+            if was_locating:
                 self._locating_train = None
+            if train_id in self._paused_for_locate:
+                self._paused_for_locate.remove(train_id)
             await self._stop_train(train_id)
             self._awaiting_release.pop(train_id, None)
             retry_trains = await self._block_manager.release_all(train_id)
             for retry_train in retry_trains:
                 retry_chain = self._track_model.next_block_chain_for_train(retry_train)
                 await self._attempt_advance(retry_train, retry_chain)
+            if was_locating:
+                await self._resume_paused_trains()
 
         return True
 
     def _check_can_enable(self, train_id: str) -> None:
         """
-        Raise DispatcherBusyError if enabling self-drive for `train_id` now
-        would break the one-locating-train-at-a-time rule.
+        Raise DispatcherBusyError if another train is already locating.
 
         An unlocalised train's position is unknown, so block protection can't
-        cover it: every other train must be stopped while it creeps, and no
-        train may start while another is locating.
+        cover it while it creeps: only one train may locate at a time. Other
+        moving trains are paused for the duration (see
+        _pause_others_for_locate) rather than refused.
         """
         if self._locating_train not in (None, train_id):
             raise DispatcherBusyError(
                 f"Train {self._locating_train} is locating; wait for it to "
                 f"finish before enabling {train_id}"
             )
-        if self._track_model.is_localised(train_id):
+
+    async def _pause_others_for_locate(self, train_id: str) -> None:
+        """
+        Stop every other moving train, keeping its blocks and granted chain, so
+        `train_id` can creep without anything else in motion. Unlike turning
+        self-drive off this leaves them protected where they stand.
+        """
+        for other in self._track_model.trains:
+            if other == train_id or not self._track_model.is_moving(other):
+                continue
+            logger.info(f"Pausing train {other} while {train_id} locates")
+            await self._stop_train(other)
+            if other not in self._paused_for_locate:
+                self._paused_for_locate.append(other)
+
+    async def _resume_paused_trains(self) -> None:
+        """Set paused trains going again once the locate that paused them ends."""
+        paused, self._paused_for_locate = self._paused_for_locate, []
+        if self._emergency:
             return
-        moving = [
-            other
-            for other in self._track_model.trains
-            if other != train_id and self._track_model.is_moving(other)
-        ]
-        if moving:
-            raise DispatcherBusyError(
-                f"Train {train_id} must locate itself but {moving} "
-                "are moving; stop them first"
-            )
+        for train_id in paused:
+            if not self._track_model.is_self_drive(train_id):
+                continue
+            if self._track_model.has_pending_edges(train_id):
+                await self._resume_train(train_id)  # its chain is still granted
+            else:
+                await self._attempt_advance(
+                    train_id, self._track_model.next_block_chain_for_train(train_id)
+                )
 
     async def _start_locating(self, train_id: str) -> None:
         """Creep `train_id` along its route until its first tag read."""
@@ -406,6 +456,7 @@ class Dispatcher:
         self._locating_train = None
         self._track_model.set_self_drive(train_id, False)
         await self._stop_train(train_id)
+        await self._resume_paused_trains()
 
     async def _handle_locate_read(self, train_id: str, sensor_id: int) -> None:
         """
@@ -446,9 +497,10 @@ class Dispatcher:
         await self._attempt_advance(
             train_id, self._track_model.next_block_chain_for_train(train_id)
         )
-        # Trains held back while this one was locating can go again.
+        # Trains paused for this locate, and any held back by it, can go again.
+        await self._resume_paused_trains()
         for other in list(self._track_model.trains):
-            if other != train_id:
+            if other != train_id and not self._track_model.is_moving(other):
                 chain = self._pending_chain.get(
                     other
                 ) or self._track_model.next_block_chain_for_train(other)
@@ -471,6 +523,7 @@ class Dispatcher:
         self._pending_chain.clear()
         self._awaiting_release.clear()
         self._locating_train = None
+        self._paused_for_locate.clear()
         self._block_manager.reset()
         for train_id in list(self._track_model.trains):
             self._track_model.reset_train(train_id)

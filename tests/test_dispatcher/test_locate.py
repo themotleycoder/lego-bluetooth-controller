@@ -121,12 +121,69 @@ class TestDispatcherLocating:
         assert d._emergency
         assert not model.is_moving("TRN-A")
 
-    async def test_cannot_locate_while_another_train_moves(self):
+    async def test_locating_pauses_a_moving_train_and_keeps_its_blocks(self):
+        d, model, _, tc, _ = build_dispatcher(build_model())
+        await d.set_self_drive("TRN-A", True)
+        await d._handle_tag_event(TagEvent("TRN-A", "3", 1.0))  # A on DE_S, moving
+        assert model.is_moving("TRN-A")
+        held = {b for b, t in d._block_manager._reserved_by.items() if t == "TRN-A"}
+        assert held
+
+        await d.set_self_drive("TRN-B", True)  # B must locate
+
+        assert not model.is_moving("TRN-A")  # paused
+        assert model.is_self_drive("TRN-A")  # not disabled
+        assert {
+            b for b, t in d._block_manager._reserved_by.items() if t == "TRN-A"
+        } == held
+        assert d._locating_train == "TRN-B"
+
+    async def test_paused_train_resumes_when_the_locate_finishes(self):
+        d, model, _, tc, _ = build_dispatcher(
+            build_model(), build_settings(dispatcher_cruise_power=60)
+        )
+        await d.set_self_drive("TRN-A", True)
+        await d._handle_tag_event(TagEvent("TRN-A", "3", 1.0))
+        await d.set_self_drive("TRN-B", True)
+        tc.handle_command.reset_mock()
+
+        await d._handle_tag_event(TagEvent("TRN-B", "1", 2.0))  # B located on BD
+
+        assert model.is_localised("TRN-B")
+        assert model.is_moving("TRN-A")
+        assert (TRN_A_HUB, 60) in [c.args for c in tc.handle_command.await_args_list]
+
+    async def test_disabling_the_locating_train_resumes_the_paused_one(self):
         d, model, *_ = build_dispatcher(build_model())
-        model.mark_stopped("TRN-B", False)
-        with pytest.raises(DispatcherBusyError):
-            await d.set_self_drive("TRN-A", True)
-        assert not model.is_self_drive("TRN-A")
+        await d.set_self_drive("TRN-A", True)
+        await d._handle_tag_event(TagEvent("TRN-A", "3", 1.0))
+        await d.set_self_drive("TRN-B", True)
+        assert not model.is_moving("TRN-A")
+
+        await d.set_self_drive("TRN-B", False)
+
+        assert model.is_moving("TRN-A")
+
+    async def test_turning_self_drive_off_while_a_grant_is_in_flight_does_not_resume(
+        self,
+    ):
+        d, model, _, tc, sc = build_dispatcher(build_model())
+        await d.set_self_drive("TRN-A", True)
+
+        async def disable_during_switch_setting(*args, **kwargs):
+            model.set_self_drive("TRN-A", False)
+            return True
+
+        sc.send_command_with_retry.side_effect = disable_during_switch_setting
+        tc.handle_command.reset_mock()
+
+        await d._handle_tag_event(TagEvent("TRN-A", "3", 1.0))
+
+        powers = [c.args[1] for c in tc.handle_command.await_args_list]
+        assert 0 in powers and powers[-1] == 0  # stopped, not resumed
+        assert not model.is_moving("TRN-A")
+        # the chain being granted (EI) was given back
+        assert d._block_manager._reserved_by.get("BLK_EI") != "TRN-A"
 
     async def test_other_train_cannot_start_while_one_is_locating(self):
         d, model, *_ = build_dispatcher(build_model())
