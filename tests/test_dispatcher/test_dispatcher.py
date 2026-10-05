@@ -258,11 +258,12 @@ class TestSmartDriveDispatch:
 
         await dispatcher._handle_tag_event(TagEvent("TRN-A", "1", 1.0))
         await dispatcher._handle_tag_event(TagEvent("TRN-B", "1", 1.0))  # queued
-        # Nose reaches D; TRN-A takes the D->E crossover (sensor 7) next.
+        # Nose reaches D; arriving on D's straight port TRN-A can only leave
+        # by the trunk, i.e. D->E straight (sensor 3).
         await dispatcher._handle_tag_event(TagEvent("TRN-A", "1", 2.0))
         train_controller.handle_command.reset_mock()
 
-        await dispatcher._handle_tag_event(TagEvent("TRN-A", "7", 3.0))
+        await dispatcher._handle_tag_event(TagEvent("TRN-A", "3", 3.0))
 
         train_controller.handle_command.assert_any_await(
             TRN_B_HUB, dispatcher._settings.dispatcher_cruise_power
@@ -554,8 +555,11 @@ class TestMissedReadRecovery:
         model = TrackModel()
         model.configure_switch_wiring("D", hub_id=1, port_name="SWITCH_A")
         model.configure_switch_wiring("E", hub_id=2, port_name="SWITCH_A")
-        model.register_train("TRN-A", hub_id=TRN_A_HUB, route=["B", "D", "E"])
-        model.register_train("TRN-B", hub_id=TRN_B_HUB, route=["B", "D", "E"])
+        model.configure_switch_wiring("I", hub_id=3, port_name="SWITCH_A")
+        model.configure_switch_wiring("K", hub_id=4, port_name="SWITCH_A")
+        route = ["B", "D", "E", "I", "K"]
+        model.register_train("TRN-A", hub_id=TRN_A_HUB, route=route)
+        model.register_train("TRN-B", hub_id=TRN_B_HUB, route=route)
         model.set_self_drive("TRN-A", True)
         model.set_self_drive("TRN-B", False)
         return model

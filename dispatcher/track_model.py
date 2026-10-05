@@ -214,6 +214,7 @@ class TrackModel:
         # sensor_id) -- the train's nose is on that edge, last read that sensor,
         # and is heading out of the edge via exit_switch.
         self._train_locate_hyps: dict[str, set[tuple[str, str, int]]] = {}
+        self._live_state_cache: Optional[set[tuple[str, str]]] = None
 
         self._build()
 
@@ -939,6 +940,64 @@ class TrackModel:
         """The port on `from_switch` a train uses to depart along `edge`."""
         return edge.from_port if edge.from_switch == from_switch else edge.to_port
 
+    def _successor_states(self, state: tuple[str, str]) -> list[tuple[str, str]]:
+        """
+        States reachable next from (edge_id, exit_switch): the train has just
+        driven along the edge and is arriving at exit_switch.
+
+        Physical rules: no reversing, a branch port connects only to the trunk
+        (never straight to diverge), and a manual switch's branch ports can't
+        be departed because their position isn't software-controlled.
+        """
+        edge_id, switch_id = state
+        entry_port = self._arrival_port(edge_id, switch_id)
+        result = []
+        for edge in self.edges_from(switch_id):
+            if edge.id == edge_id:
+                continue
+            port = self._departure_port(edge, switch_id)
+            if self._edge_requires_manual_position(switch_id, port):
+                continue
+            if entry_port != SwitchPort.TRUNK and port != SwitchPort.TRUNK:
+                continue
+            result.append((edge.id, self._other_switch(edge, switch_id)))
+        return result
+
+    def _live_states(self) -> set[tuple[str, str]]:
+        """
+        States from which a train can keep moving forever, found by
+        repeatedly dropping states with no live successor. Topology is fixed,
+        so this is computed once.
+        """
+        if self._live_state_cache is None:
+            live = {
+                (e.id, switch)
+                for e in self.edges.values()
+                for switch in (e.from_switch, e.to_switch)
+            }
+            changed = True
+            while changed:
+                changed = False
+                for state in list(live):
+                    if not any(n in live for n in self._successor_states(state)):
+                        live.discard(state)
+                        changed = True
+            self._live_state_cache = live
+        return self._live_state_cache
+
+    def _arrival_port(
+        self, edge_id: Optional[str], switch_id: str
+    ) -> Optional[SwitchPort]:
+        """The port on `switch_id` that `edge_id` arrives at, or None if it doesn't touch it."""
+        edge = self.edges.get(edge_id) if edge_id else None
+        if edge is None:
+            return None
+        if edge.to_switch == switch_id:
+            return edge.to_port
+        if edge.from_switch == switch_id:
+            return edge.from_port
+        return None
+
     def _other_switch(self, edge: Edge, switch_id: str) -> str:
         """The switch at the far end of `edge` from `switch_id`."""
         return edge.to_switch if edge.from_switch == switch_id else edge.from_switch
@@ -983,8 +1042,36 @@ class TrackModel:
         if edge_tick is None:
             edge_tick = self._train_edge_tick.get(train_id, {})
 
+        # A switch joins its trunk to exactly one of straight/diverge, never
+        # straight to diverge, so a train that arrived on a branch port can
+        # only leave by the trunk (and one that arrived on the trunk may take
+        # either branch). Without this the dispatcher plans moves the track
+        # can't make.
+        entry_port = self._arrival_port(last_edge_id, current_switch)
+        if entry_port is not None:
+            candidates = [
+                e
+                for e in candidates
+                if e.id == last_edge_id
+                or entry_port == SwitchPort.TRUNK
+                or self._departure_port(e, current_switch) == SwitchPort.TRUNK
+            ]
+
         non_reversing = [e for e in candidates if e.id != last_edge_id]
-        pool = non_reversing or candidates
+        if entry_port is not None:
+            # A train can't turn around: with no way onward it has to stop.
+            if not non_reversing:
+                return None
+            pool = non_reversing
+        else:
+            pool = non_reversing or candidates
+
+        # Never steer onto an edge the train can't leave again (e.g. arriving
+        # on a manual switch's trunk, which would need a branch it can't set).
+        live = self._live_states()
+        pool = [
+            e for e in pool if (e.id, self._other_switch(e, current_switch)) in live
+        ] or pool
 
         # Prefer an exit nobody else is in: a train that insists on the
         # least-recently-visited edge even when another train holds it just
@@ -1005,10 +1092,46 @@ class TrackModel:
         current_switch = self.train_position.get(train_id)
         if current_switch is None:
             return None
-        chain: list[Edge] = []
+        return self._smart_chain_from(
+            train_id,
+            current_switch,
+            self._train_last_edge.get(train_id),
+            dict(self._train_edge_tick.get(train_id, {})),
+            self._train_tick.get(train_id, 0),
+        )
+
+    def preview_next_chain_smart_drive(self, train_id: str) -> Optional[list[Edge]]:
+        """
+        The chain a smart-drive train would most likely pick *after* its
+        pending one, assuming the pending edges are confirmed.
+
+        Only a prediction -- the real choice is made when the pending chain
+        confirms and depends on which blocks are free then -- so it is used
+        to pre-set switches (best effort), never to confirm a missed read.
+        """
+        position = self.train_position.get(train_id)
+        if position is None or not self.is_smart_drive(train_id):
+            return None
         last_edge_id = self._train_last_edge.get(train_id)
         edge_tick = dict(self._train_edge_tick.get(train_id, {}))
         tick = self._train_tick.get(train_id, 0)
+        for edge in self._pending_edges.get(train_id, []):
+            position = self._other_switch(edge, position)
+            tick += 1
+            edge_tick[edge.id] = tick
+            last_edge_id = edge.id
+        return self._smart_chain_from(train_id, position, last_edge_id, edge_tick, tick)
+
+    def _smart_chain_from(
+        self,
+        train_id: str,
+        current_switch: str,
+        last_edge_id: Optional[str],
+        edge_tick: dict[str, int],
+        tick: int,
+    ) -> Optional[list[Edge]]:
+        """Build a smart-drive chain starting at `current_switch` from the given state."""
+        chain: list[Edge] = []
         # Safety bound: no chain should ever need more hops than there are edges.
         for _ in range(len(self.edges) + 1):
             edge = self._choose_next_edge(
@@ -1023,6 +1146,9 @@ class TrackModel:
             current_switch = self._other_switch(edge, current_switch)
             if edge.sensors:
                 break
+        if chain and not chain[-1].sensors:
+            # Ends at a dead end with no tag to confirm it: never enter it.
+            return None
         return chain or None
 
     def grant_pending_chain(self, train_id: str, chain: list[Edge]) -> None:

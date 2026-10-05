@@ -292,3 +292,39 @@ class TestLocateHandoff:
 
         powers = [c.args[1] for c in tc.handle_command.await_args_list]
         assert powers == [25, 0, 60]
+
+
+class TestSmartDrivePresetNextChain:
+    def test_preview_follows_the_pending_chain(self):
+        model = build_smart_model()
+        model.locate_read("S", 5, 1.0)  # BK, then 14: toward B
+        model.locate_read("S", 14, 2.0)
+        chain = model.next_block_chain_for_train("S")
+        assert [e.id for e in chain] == ["BD"]
+        model.grant_pending_chain("S", chain)
+
+        preview = model.preview_next_chain_smart_drive("S")
+
+        # Arriving at D on its straight port the train can only leave by the
+        # trunk, so DE_S (sensor 3) -- not the DE_D crossover.
+        assert [e.id for e in preview] == ["DE_S"]
+
+    def test_preview_is_none_for_fixed_route_trains(self):
+        assert build_model(locate=False).preview_next_chain_smart_drive("TRN-A") is None
+
+    async def test_granting_a_chain_presets_the_next_chains_switches(self):
+        d, model, _, _, sc = build_dispatcher(build_smart_model())
+        await d.set_self_drive("S", True)
+        await d._handle_tag_event(TagEvent("S", "5", 1.0))
+        await d._handle_tag_event(TagEvent("S", "14", 2.0))  # localised, BD granted
+        sc.send_command_with_retry.reset_mock()
+
+        await d._preset_next_chain_switches("S")
+
+        # DE_S needs E straight; D is left alone while the pending chain
+        # still has to drive through it.
+        sent = {
+            (c.args[0], c.args[2]) for c in sc.send_command_with_retry.await_args_list
+        }
+        assert (2, 0) in sent  # E (hub 2 in the test wiring) -> straight
+        assert all(hub != 1 for hub, _ in sent)

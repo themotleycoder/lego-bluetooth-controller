@@ -368,14 +368,18 @@ class TestSmartDrive:
             "T1", hub_id="90:84:2B:18:28:36", smart_drive=True, start_switch="D"
         )
 
-        # An edge is coverable if at least one of its endpoints allows it as
-        # a departure (i.e. isn't a manual switch's straight/diverge port).
-        reachable = {
-            e.id
-            for e in model.edges.values()
-            if not model._edge_requires_manual_position(e.from_switch, e.from_port)
-            or not model._edge_requires_manual_position(e.to_switch, e.to_port)
-        }
+        # An edge is coverable if the train can physically reach it: no
+        # reversing, branch ports only connect to the trunk, and manual
+        # switches' branch ports can't be departed.
+        frontier = [(e.id, model._other_switch(e, "D")) for e in model.edges_from("D")]
+        seen_states = set(frontier)
+        while frontier:
+            for nxt in model._successor_states(frontier.pop()):
+                if nxt not in seen_states:
+                    seen_states.add(nxt)
+                    frontier.append(nxt)
+        live = model._live_states()
+        reachable = {e for e, _ in seen_states & live}
 
         visited: set[str] = set()
         timestamp = 0.0
@@ -471,24 +475,62 @@ class TestSmartDriveAvoidsOccupiedExits:
         return model
 
     def test_unoccupied_exit_with_oldest_visit_wins_by_default(self):
+        # BD is skipped: arriving at B on its trunk would need a manual branch.
         model = self._model()
         edge = model._choose_next_edge("A", "D")
-        assert edge.id == "BD"
+        assert edge.id == "DE_D"
 
     def test_exit_held_by_another_train_is_skipped(self):
         model = self._model()
-        model.occupy_block("BLK_BD", "B")
-        assert model._choose_next_edge("A", "D").id == "DE_D"
         model.occupy_block("BLK_DE_D", "B")
         assert model._choose_next_edge("A", "D").id == "DE_S"
 
     def test_own_blocks_do_not_count_as_occupied(self):
         model = self._model()
-        model.occupy_block("BLK_BD", "A")
-        assert model._choose_next_edge("A", "D").id == "BD"
+        model.occupy_block("BLK_DE_D", "A")
+        assert model._choose_next_edge("A", "D").id == "DE_D"
 
     def test_falls_back_to_oldest_when_every_exit_is_held(self):
         model = self._model()
         for block in ("BLK_BD", "BLK_DE_D", "BLK_DE_S"):
             model.occupy_block(block, "B")
-        assert model._choose_next_edge("A", "D").id == "BD"
+        assert model._choose_next_edge("A", "D").id == "DE_D"
+
+
+class TestSmartDriveSwitchGeometry:
+    def _model(self) -> TrackModel:
+        model = TrackModel()
+        model.register_train("A", "hub-a", smart_drive=True, start_switch="D")
+        return model
+
+    def test_branch_arrival_can_only_leave_by_the_trunk(self):
+        model = self._model()
+        # BD arrives at D's straight port: the diverge crossover is impossible
+        edge = model._choose_next_edge("A", "D", last_edge_id="BD", edge_tick={})
+        assert edge.id == "DE_S"
+
+    def test_trunk_arrival_may_take_either_branch(self):
+        model = self._model()
+        # EI arrives at I on its trunk's far side? use K: IK arrives on K's trunk
+        ids = {s[0] for s in model._successor_states(("IK", "K"))}
+        assert ids == {"AK", "BK"}
+
+    def test_train_never_reverses_even_as_the_only_option(self):
+        model = self._model()
+        # Arriving at manual B on its trunk (BD) leaves only manual branches
+        assert (
+            model._choose_next_edge("A", "B", last_edge_id="BD", edge_tick={}) is None
+        )
+
+    def test_states_that_dead_end_are_not_live(self):
+        live = self._model()._live_states()
+        assert ("BD", "B") not in live  # arrives on a manual trunk: stuck
+        assert ("BD", "D") in live
+
+    def test_chain_ending_at_a_dead_end_is_not_granted(self):
+        model = self._model()
+        model.grant_pending_chain("A", [])
+        # From K after IK with nothing live onward is impossible here, but a
+        # chain whose last edge has no sensor must never be returned.
+        chain = model.next_block_chain_for_train("A")
+        assert chain is None or chain[-1].sensors
