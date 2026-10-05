@@ -868,22 +868,28 @@ class TrackModel:
                 break
         return chain or None
 
-    def lookahead_chain(self, train_id: str) -> Optional[list[Edge]]:
+    def lookahead_chain(self, train_id: str, ahead: int = 1) -> Optional[list[Edge]]:
         """
-        The chain a train would be granted *after* its current pending one,
-        or None for trains without a route. For a smart-drive train this is
-        a prediction (see preview_next_chain_smart_drive) -- the same chain
-        its switches are pre-set for, so a missed read can be recovered from
-        it.
+        The chain a train would be granted `ahead` chains after its current
+        pending one (1 = the very next), or None for trains without a route.
+        For a smart-drive train this is a prediction (see
+        preview_next_chain_smart_drive) -- the same chain its switches are
+        pre-set for, so a missed read can be recovered from it.
         """
         train = self.trains.get(train_id)
         if train is not None and self.is_smart_drive(train_id):
-            return self.preview_next_chain_smart_drive(train_id)
+            return self.preview_next_chain_smart_drive(train_id, ahead)
         if train is None or not train.route:
             return None
         pending = self._pending_edges.get(train_id, [])
         start_idx = self._train_route_index.get(train_id, 0) + len(pending)
-        return self._fixed_route_chain(train, start_idx)
+        chain = self._fixed_route_chain(train, start_idx)
+        for _ in range(ahead - 1):
+            if not chain:
+                return None
+            start_idx += len(chain)
+            chain = self._fixed_route_chain(train, start_idx)
+        return chain
 
     def lookahead_chain_for_sensor(
         self, train_id: str, sensor_id: int
@@ -1104,15 +1110,18 @@ class TrackModel:
             self._train_tick.get(train_id, 0),
         )
 
-    def preview_next_chain_smart_drive(self, train_id: str) -> Optional[list[Edge]]:
+    def preview_next_chain_smart_drive(
+        self, train_id: str, ahead: int = 1
+    ) -> Optional[list[Edge]]:
         """
-        The chain a smart-drive train would most likely pick *after* its
-        pending one, assuming the pending edges are confirmed.
+        The chain a smart-drive train would most likely pick `ahead` chains
+        after its pending one (1 = the very next), assuming each earlier one
+        is confirmed.
 
         Only a prediction -- the real choice is made when the pending chain
-        confirms and depends on which blocks are free then. It is what the
-        next chain's switches are pre-set to, so a train that missed a tag
-        has physically followed it.
+        confirms and depends on which blocks are free then. It is what
+        upcoming chains' switches are pre-set to, so a train that missed a
+        tag has physically followed it.
         """
         position = self.train_position.get(train_id)
         if position is None or not self.is_smart_drive(train_id):
@@ -1120,12 +1129,23 @@ class TrackModel:
         last_edge_id = self._train_last_edge.get(train_id)
         edge_tick = dict(self._train_edge_tick.get(train_id, {}))
         tick = self._train_tick.get(train_id, 0)
-        for edge in self._pending_edges.get(train_id, []):
-            position = self._other_switch(edge, position)
-            tick += 1
-            edge_tick[edge.id] = tick
-            last_edge_id = edge.id
-        return self._smart_chain_from(train_id, position, last_edge_id, edge_tick, tick)
+        steps = list(self._pending_edges.get(train_id, []))
+        chain: Optional[list[Edge]] = None
+        for depth in range(ahead + 1):
+            for edge in steps:
+                position = self._other_switch(edge, position)
+                tick += 1
+                edge_tick[edge.id] = tick
+                last_edge_id = edge.id
+            if depth == ahead:
+                break
+            chain = self._smart_chain_from(
+                train_id, position, last_edge_id, dict(edge_tick), tick
+            )
+            if not chain:
+                return None
+            steps = chain
+        return chain
 
     def _smart_chain_from(
         self,

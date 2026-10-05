@@ -286,28 +286,33 @@ class Dispatcher:
 
     async def _preset_next_chain_switches(self, train_id: str) -> None:
         """
-        Set the switches for the chain after the one just granted, ahead of
-        the tag read that would normally trigger it.
+        Set the switches for the next two chains after the one just granted,
+        ahead of the tag reads that would normally trigger them.
 
         Switches are otherwise only set once a tag confirms the previous
         chain, so a single missed read would leave the next switch in
-        whatever position it happened to be in. This is best effort: a
-        failure only logs, since the chain is set again (and verified) when
-        it is actually granted. Switches the current chain or another train
-        depends on are left alone.
+        whatever position it happened to be in -- and the nose is usually
+        close to that switch when a tag is read, leaving no time to move it.
+        Setting two chains ahead gives a missed read one chain of margin.
+        Best effort: a failure only logs, since a chain is set again (and
+        verified) when it is actually granted. Switches a granted chain or
+        another train depends on, or an earlier previewed chain needs, are
+        left alone.
         """
-        chain = self._track_model.lookahead_chain(train_id)
-        if not chain:
-            return
         exclude = self._track_model.switches_reserved_from(train_id)
-        ok = await self._block_manager.set_switches_for_chain(
-            chain, self._switch_controller, exclude=exclude
-        )
-        if not ok:
-            logger.warning(
-                f"Could not pre-set switches for {train_id}'s next chain; "
-                "they will be set when the chain is granted"
+        for ahead in (1, 2):
+            chain = self._track_model.lookahead_chain(train_id, ahead)
+            if not chain:
+                return
+            ok = await self._block_manager.set_switches_for_chain(
+                chain, self._switch_controller, exclude=set(exclude)
             )
+            if not ok:
+                logger.warning(
+                    f"Could not pre-set switches for {train_id}'s next chain; "
+                    "they will be set when the chain is granted"
+                )
+            exclude |= {sw for sw, _ in self._track_model.route_switch_settings(chain)}
 
     async def set_self_drive(self, train_id: str, enabled: bool) -> bool:
         """

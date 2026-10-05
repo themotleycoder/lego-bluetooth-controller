@@ -355,3 +355,26 @@ class TestSmartDriveMissedRead:
         assert "CF" not in {e.id for e in model.lookahead_chain("S")}
         await d._handle_tag_event(TagEvent("S", "11", 4.0))  # C-F: nowhere near
         assert d._emergency
+
+
+class TestLookaheadDepth:
+    def test_fixed_route_lookahead_steps_one_chain_at_a_time(self):
+        model = build_model(locate=False)
+        assert [e.id for e in model.lookahead_chain("TRN-A", 1)] == ["BD"]
+        assert [e.id for e in model.lookahead_chain("TRN-A", 2)] == ["DE_S"]
+        assert [e.id for e in model.lookahead_chain("TRN-A", 3)] == ["EI"]
+
+    def test_smart_preview_two_ahead_continues_from_the_first(self):
+        model = build_smart_model()
+        model.locate_read("S", 5, 1.0)
+        model.locate_read("S", 14, 2.0)  # at B heading to D
+        first = model.preview_next_chain_smart_drive("S", 1)
+        second = model.preview_next_chain_smart_drive("S", 2)
+        assert first and second and first != second
+
+    async def test_two_chains_ahead_are_preset_after_a_grant(self):
+        d, model, _, _, sc = build_dispatcher(build_model(locate=False))
+        await d.set_self_drive("TRN-A", True)  # grants BD (D straight)
+        # BD needs D; the next chain (DE_S) needs E, which is pre-set ahead
+        hubs = {c.args[0] for c in sc.send_command_with_retry.await_args_list}
+        assert 2 in hubs  # E, for the next chain (D->E straight)
