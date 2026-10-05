@@ -224,6 +224,83 @@ class TestSelfDriveEndpoint:
         assert "locating" in response.json()["detail"]
 
 
+class TestPlaceEndpoint:
+    """Test suite for POST /dispatcher/place and GET /dispatcher/track."""
+
+    BODY = {"hub_id": "90:84:2B:18:28:36", "edge": "DE_S", "toward": "E"}
+
+    def test_place_without_auth(self, client):
+        assert client.post("/dispatcher/place", json=self.BODY).status_code == 401
+
+    def test_place_dispatcher_disabled(self, client, test_api_key):
+        response = client.post(
+            "/dispatcher/place", json=self.BODY, headers={"X-API-Key": test_api_key}
+        )
+        assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+
+    def test_place_unknown_hub(self, client, test_api_key):
+        mock_dispatcher = MagicMock()
+        mock_dispatcher.track_model.train_id_for_hub_id.return_value = None
+        with patch("webservice.train_service.dispatcher", mock_dispatcher):
+            response = client.post(
+                "/dispatcher/place", json=self.BODY, headers={"X-API-Key": test_api_key}
+            )
+        assert response.status_code == status.HTTP_404_NOT_FOUND
+
+    def test_place_success(self, client, test_api_key):
+        mock_dispatcher = MagicMock()
+        mock_dispatcher.track_model.train_id_for_hub_id.return_value = "TRN-A"
+        mock_dispatcher.track_model.train_position = {"TRN-A": "E"}
+        edge = MagicMock()
+        edge.id = "DE_S"
+        mock_dispatcher.place_train = AsyncMock(return_value=edge)
+        with patch("webservice.train_service.dispatcher", mock_dispatcher):
+            response = client.post(
+                "/dispatcher/place", json=self.BODY, headers={"X-API-Key": test_api_key}
+            )
+        assert response.status_code == status.HTTP_200_OK
+        assert response.json() == {
+            "status": "success",
+            "train_id": "TRN-A",
+            "edge": "DE_S",
+            "position": "E",
+        }
+        mock_dispatcher.place_train.assert_awaited_with("TRN-A", "DE_S", "E")
+
+    def test_place_invalid_is_400_and_busy_is_409(self, client, test_api_key):
+        from dispatcher.dispatcher import DispatcherBusyError
+
+        mock_dispatcher = MagicMock()
+        mock_dispatcher.track_model.train_id_for_hub_id.return_value = "TRN-A"
+        with patch("webservice.train_service.dispatcher", mock_dispatcher):
+            mock_dispatcher.place_train = AsyncMock(side_effect=ValueError("bad"))
+            bad = client.post(
+                "/dispatcher/place", json=self.BODY, headers={"X-API-Key": test_api_key}
+            )
+            mock_dispatcher.place_train = AsyncMock(
+                side_effect=DispatcherBusyError("held")
+            )
+            busy = client.post(
+                "/dispatcher/place", json=self.BODY, headers={"X-API-Key": test_api_key}
+            )
+        assert bad.status_code == status.HTTP_400_BAD_REQUEST
+        assert busy.status_code == status.HTTP_409_CONFLICT
+
+    def test_track_lists_edges(self, client, test_api_key):
+        from dispatcher.track_model import TrackModel
+
+        mock_dispatcher = MagicMock()
+        mock_dispatcher.track_model = TrackModel()
+        with patch("webservice.train_service.dispatcher", mock_dispatcher):
+            response = client.get(
+                "/dispatcher/track", headers={"X-API-Key": test_api_key}
+            )
+        edges = response.json()["edges"]
+        assert response.status_code == status.HTTP_200_OK
+        assert edges["BK"]["sensors"] == [2, 14, 5]
+        assert {edges["DE_S"]["from"], edges["DE_S"]["to"]} == {"D", "E"}
+
+
 class TestSwitchControlEndpoints:
     """Test suite for switch control endpoints."""
 

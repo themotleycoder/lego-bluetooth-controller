@@ -599,6 +599,11 @@ class TrackModel:
             locate_on_start=self._train_locate_on_start.get(train_id, False),
         )
 
+    def last_confirmed_edge(self, train_id: str) -> Optional[Edge]:
+        """The edge a train last confirmed (or was placed on), if any."""
+        edge_id = self._train_last_confirmed_edge.get(train_id)
+        return self.edges.get(edge_id) if edge_id else None
+
     def is_localised(self, train_id: str) -> bool:
         """False only for a locate-on-start train that hasn't yet read a tag."""
         return self._train_localised.get(train_id, True)
@@ -628,12 +633,83 @@ class TrackModel:
         else:
             return None
 
-        self._train_route_index[train_id] = i + 1
-        self.train_position[train_id] = route[(i + 1) % len(route)]
+        self._commit_position(
+            train_id, edge, route[(i + 1) % len(route)], timestamp, route_index=i + 1
+        )
+        return edge
+
+    def _commit_position(
+        self,
+        train_id: str,
+        edge: Edge,
+        exit_switch: str,
+        timestamp: float,
+        route_index: Optional[int] = None,
+    ) -> None:
+        """
+        Record that `train_id` is on `edge` heading out of `exit_switch`: the
+        edge counts as confirmed, nothing is pending, and the train is
+        localised. Shared by tag-based locating and explicit placement.
+        """
+        if route_index is not None:
+            self._train_route_index[train_id] = route_index
+        self.train_position[train_id] = exit_switch
         self._train_last_confirmed_edge[train_id] = edge.id
+        if self.is_smart_drive(train_id):
+            self._train_last_edge[train_id] = edge.id
+            tick = self._train_tick.get(train_id, 0) + 1
+            self._train_tick[train_id] = tick
+            self._train_edge_tick.setdefault(train_id, {})[edge.id] = tick
+        self._train_locate_hyps.pop(train_id, None)
         self._pending_edges[train_id] = []
         self._train_localised[train_id] = True
         self.mark_tag_seen(train_id, timestamp)
+
+    def validate_placement(
+        self, train_id: str, edge_id: str, toward_switch: str
+    ) -> tuple[Edge, Optional[int]]:
+        """
+        Check that `train_id` can be on `edge_id` heading toward
+        `toward_switch`; returns the edge and, for a fixed route, the route
+        index to set. Raises ValueError with a reason otherwise.
+        """
+        train = self.trains.get(train_id)
+        if train is None:
+            raise ValueError(f"Unknown train {train_id}")
+        edge = self.edges.get(edge_id)
+        if edge is None:
+            raise ValueError(f"Unknown edge {edge_id}")
+        if toward_switch not in (edge.from_switch, edge.to_switch):
+            raise ValueError(
+                f"Switch {toward_switch} is not an end of edge {edge_id} "
+                f"({edge.from_switch} - {edge.to_switch})"
+            )
+        if self.is_smart_drive(train_id) or not train.route:
+            return edge, None
+        route = train.route
+        for i in range(len(route)):
+            candidates = self.edge_between(route[i], route[(i + 1) % len(route)])
+            if candidates and candidates[0] == edge:
+                if route[(i + 1) % len(route)] != toward_switch:
+                    raise ValueError(
+                        f"{train_id} runs {route[i]} -> {route[(i + 1) % len(route)]} "
+                        f"on {edge_id}; it can't face {toward_switch}"
+                    )
+                return edge, i + 1
+        raise ValueError(f"Edge {edge_id} is not on {train_id}'s route")
+
+    def place_train(
+        self, train_id: str, edge_id: str, toward_switch: str, timestamp: float
+    ) -> Edge:
+        """
+        Put a train on a known edge heading toward `toward_switch`, with no
+        creeping to find it. Raises ValueError if that isn't possible (see
+        validate_placement).
+        """
+        edge, route_index = self.validate_placement(train_id, edge_id, toward_switch)
+        self._commit_position(
+            train_id, edge, toward_switch, timestamp, route_index=route_index
+        )
         return edge
 
     def locate_read(
@@ -670,16 +746,7 @@ class TrackModel:
 
         edge_id, exit_switch, _ = next(iter(hyps))
         located = self.edges[edge_id]
-        self._train_locate_hyps.pop(train_id, None)
-        self.train_position[train_id] = exit_switch
-        self._train_last_edge[train_id] = located.id
-        self._train_last_confirmed_edge[train_id] = located.id
-        tick = self._train_tick.get(train_id, 0) + 1
-        self._train_tick[train_id] = tick
-        self._train_edge_tick.setdefault(train_id, {})[located.id] = tick
-        self._pending_edges[train_id] = []
-        self._train_localised[train_id] = True
-        self.mark_tag_seen(train_id, timestamp)
+        self._commit_position(train_id, located, exit_switch, timestamp)
         return LocateStatus.LOCATED, located
 
     def _initial_hypotheses(

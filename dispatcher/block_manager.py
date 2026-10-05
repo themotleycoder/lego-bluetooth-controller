@@ -79,6 +79,10 @@ class BlockManager:
                 self._grant(edge.block, train_id)
         return True
 
+    def holder_of(self, block_id: str) -> Optional[str]:
+        """The train currently holding `block_id`, or None if it is free."""
+        return self._reserved_by.get(block_id)
+
     async def claim_available(self, train_id: str, edges: List[Edge]) -> List[Edge]:
         """
         Claim every edge's block that is free (or already `train_id`'s own).

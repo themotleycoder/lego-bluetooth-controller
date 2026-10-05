@@ -376,7 +376,10 @@ class Dispatcher:
             await self._pause_others_for_locate(train_id)
             await self._start_locating(train_id)
         elif enabled:
-            await self._claim_start_blocks(train_id)
+            if self._track_model.last_confirmed_edge(train_id) is not None:
+                await self._claim_known_position(train_id)
+            else:
+                await self._claim_start_blocks(train_id)
             chain = self._track_model.next_block_chain_for_train(train_id)
             await self._attempt_advance(train_id, chain)
         else:
@@ -529,6 +532,68 @@ class Dispatcher:
             self._track_model.reset_train(train_id)
         logger.info("Dispatcher state reset")
         return dict(self._track_model.train_position)
+
+    async def _claim_known_position(self, train_id: str) -> None:
+        """
+        Hold the block of the edge a placed or localised train is on.
+
+        Unlike _claim_start_blocks this knows where the train is, so it claims
+        just that edge instead of everything around a switch. The edge is held
+        until the train confirms its next chain.
+        """
+        edge = self._track_model.last_confirmed_edge(train_id)
+        if edge is None:
+            return
+        unavailable = await self._block_manager.claim_available(train_id, [edge])
+        if unavailable:
+            logger.warning(
+                f"Train {train_id} is on {edge.id} but another train holds its "
+                "block; check the placements"
+            )
+        else:
+            self._awaiting_release[train_id] = [edge]
+
+    async def place_train(
+        self, train_id: str, edge_id: str, toward_switch: str
+    ) -> Edge:
+        """
+        Tell the dispatcher where a train physically is: on `edge_id`, facing
+        `toward_switch`. The train is localised there and its block claimed,
+        with no creeping to find it -- the way to bring on a second train, since
+        a train feeling its way around has no block protection and can run
+        into one that is parked.
+
+        Raises ValueError if the placement is impossible (unknown train/edge,
+        switch not an end of the edge, against a fixed route's direction), and
+        DispatcherBusyError if the train is moving or locating, or another
+        train holds the edge's block. The train is not started; enable
+        self-drive afterwards.
+        """
+        edge, _ = self._track_model.validate_placement(train_id, edge_id, toward_switch)
+        if self._track_model.is_moving(train_id) or self._locating_train == train_id:
+            raise DispatcherBusyError(
+                f"Train {train_id} is moving or locating; stop it before placing it"
+            )
+        holder = self._block_manager.holder_of(edge.block)
+        if holder not in (None, train_id):
+            raise DispatcherBusyError(
+                f"{edge_id} is held by {holder}; it can't also be where {train_id} is"
+            )
+        # Drop whatever the train held from before, then take its real edge.
+        retry_trains = await self._block_manager.release_all(train_id)
+        self._awaiting_release.pop(train_id, None)
+        self._pending_chain.pop(train_id, None)
+        self._track_model.place_train(train_id, edge_id, toward_switch, time.time())
+        await self._block_manager.claim_available(train_id, [edge])
+        self._awaiting_release[train_id] = [edge]
+        for retry_train in retry_trains:
+            retry_chain = self._track_model.next_block_chain_for_train(retry_train)
+            await self._attempt_advance(retry_train, retry_chain)
+        logger.info(
+            f"Train {train_id} placed on {edge_id} facing {toward_switch}; now at "
+            f"{self._track_model.train_position[train_id]}"
+        )
+        return edge
 
     async def _claim_start_blocks(self, train_id: str) -> None:
         """

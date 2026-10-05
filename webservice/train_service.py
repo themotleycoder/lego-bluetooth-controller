@@ -183,6 +183,25 @@ class SelfDriveCommand(BaseModel):
         }
 
 
+class PlaceCommand(BaseModel):
+    """Tell the dispatcher where a train physically is."""
+
+    hub_id: str = Field(..., description="BLE address of the train hub")
+    edge: str = Field(..., description="Id of the track edge the train is on")
+    toward: str = Field(
+        ..., description="Id of the switch at the end of the edge the train faces"
+    )
+
+    class Config:
+        json_schema_extra = {
+            "example": {
+                "hub_id": "90:84:2B:18:28:36",
+                "edge": "BD",
+                "toward": "D",
+            }
+        }
+
+
 class SwitchCommand(BaseModel):
     """Command to control track switch position."""
 
@@ -412,6 +431,81 @@ async def control_self_drive(
     except Exception as e:
         logger.error(f"Self-drive command failed: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post(
+    "/dispatcher/place",
+    tags=["Train Control"],
+    summary="Place a train on a known edge",
+    description=(
+        "Tell the dispatcher which track edge a train is on and which switch it "
+        "faces. The train is localised there and its block claimed, with no "
+        "creeping to find it -- use this to bring on a second train. Does not "
+        "start the train; enable self-drive afterwards."
+    ),
+)
+@limiter.limit("30/minute")
+async def place_train(
+    request: Request, command: PlaceCommand, api_key: str = Depends(api_key_header)
+):
+    """Place a train on a known edge, facing a known switch."""
+    await verify_api_key(api_key)
+
+    if dispatcher is None:
+        raise HTTPException(status_code=503, detail="Dispatcher is not enabled")
+
+    train_id = dispatcher.track_model.train_id_for_hub_id(command.hub_id)
+    if train_id is None:
+        raise HTTPException(
+            status_code=404, detail=f"No train registered for hub {command.hub_id}"
+        )
+
+    try:
+        edge = await dispatcher.place_train(train_id, command.edge, command.toward)
+        return {
+            "status": "success",
+            "train_id": train_id,
+            "edge": edge.id,
+            "position": dispatcher.track_model.train_position.get(train_id),
+        }
+    except DispatcherBusyError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Place command failed: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get(
+    "/dispatcher/track",
+    tags=["Dispatcher"],
+    summary="List track edges",
+    description="Edge ids, the switches at their ends and their tags, for /dispatcher/place",
+)
+@limiter.limit("60/minute")
+async def get_dispatcher_track(
+    request: Request, api_key: str = Depends(api_key_header)
+):
+    """List every edge with its end switches, tags and block."""
+    await verify_api_key(api_key)
+
+    if dispatcher is None:
+        raise HTTPException(status_code=404, detail="Dispatcher not enabled")
+
+    return {
+        "edges": {
+            e.id: {
+                "from": e.from_switch,
+                "to": e.to_switch,
+                "sensors": e.sensors,
+                "block": e.block,
+            }
+            for e in dispatcher.track_model.edges.values()
+        }
+    }
 
 
 # ===========================================
