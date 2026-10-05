@@ -419,3 +419,14 @@ class TestInvertedSwitch:
             (c.args[1], c.args[2]) for c in sc.send_command_with_retry.await_args_list
         }
         assert ("SWITCH_A", 1) in sent  # G is hub 4 in this wiring; diverge stays 1
+
+
+class TestWatchdogAfterResume:
+    async def test_a_train_parked_for_a_while_is_not_flagged_when_resumed(self):
+        d, model, *_ = build_dispatcher(build_model(locate=False))
+        model.mark_tag_seen("TRN-A", time.time() - 60)  # last read a minute ago
+
+        await d.set_self_drive("TRN-A", True)
+
+        assert model.is_moving("TRN-A")
+        assert model.seconds_since_last_tag("TRN-A") < 1.0

@@ -516,6 +516,10 @@ class Dispatcher:
         if train is None:
             return
         self._track_model.mark_stopped(train_id, False)
+        # The watchdog times from the last tag read, which is stale for a train
+        # that was stopped on purpose (parked, or queued on a held block):
+        # restart its clock on resume so it isn't flagged as overdue instantly.
+        self._track_model.mark_tag_seen(train_id, time.time())
         try:
             await self._train_controller.handle_command(
                 train.hub_id,
