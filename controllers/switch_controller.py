@@ -80,9 +80,9 @@ class SwitchController:
         self.switch_statuses: Dict[int, dict] = {}
         self.last_update_times: Dict[int, float] = {}
         self.hub_status_flags: Dict[int, int] = {}  # hub_id -> PybricksStatusFlag bits
-        self.reliability_stats: Dict[
-            str, dict
-        ] = {}  # switch_name -> {attempts, successes}
+        self.reliability_stats: Dict[str, dict] = (
+            {}
+        )  # switch_name -> {attempts, successes}
 
         # Invoked for every BLE device this controller's scan sees, not just
         # switch hubs -- lets TrainController piggyback on this scan to find

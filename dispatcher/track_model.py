@@ -17,7 +17,6 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Optional
 
-
 # ---------------------------------------------------------------------------
 # Enums
 # ---------------------------------------------------------------------------
@@ -58,9 +57,9 @@ class Switch:
     # BLE wiring, populated at runtime from config (see TrackModel.configure_switch_wiring) --
     # unset for manual switches, which the dispatcher never actuates.
     hub_id: Optional[int] = None
-    port_name: Optional[
-        str
-    ] = None  # e.g. "SWITCH_A", matches SwitchController's convention
+    port_name: Optional[str] = (
+        None  # e.g. "SWITCH_A", matches SwitchController's convention
+    )
 
     def __repr__(self) -> str:
         return f"SW_{self.id}({self.switch_type.value})"
@@ -129,9 +128,9 @@ class Train:
 
     id: str
     hub_id: str  # BLE address of the train hub, e.g. "90:84:2B:18:28:36"
-    route: Optional[
-        list[str]
-    ] = None  # cyclic list of switch ids, or None if smart-drive
+    route: Optional[list[str]] = (
+        None  # cyclic list of switch ids, or None if smart-drive
+    )
 
 
 @dataclass

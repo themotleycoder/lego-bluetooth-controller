@@ -5,8 +5,8 @@ It also covers auth/read/write on a mifare card.
 
 from time import sleep_ms, ticks_ms, ticks_diff  # pyright: ignore
 
-_ACK = b"\x00\x00\xFF\x00\xFF\x00"
-_NACK = b"\x00\x00\xFF\xFF\x00\x00"
+_ACK = b"\x00\x00\xff\x00\xff\x00"
+_NACK = b"\x00\x00\xff\xff\x00\x00"
 _PN532_ADDR = 0x24
 _PREAMBLE = 0x00
 _POSTAMBLE = 0x00
